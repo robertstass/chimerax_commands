@@ -1,3 +1,4 @@
+runscript ./chimerax_custom_setup.py
 open ./chimerax_molmap_cube.py
 open ./chimerax_soft_edge_mask.py
 open ./chimerax_align_center.py
@@ -13,3 +14,5 @@ open ./chimerax_selection_to_csv.py
 open ./chimerax_clip_list_relative.py
 open ./chimerax_movie_keyframes.py
 open ./chimerax_selection_to_chromakey.py
+open ./chimerax_auto_focus_masks.py
+open ./chimerax_focus_mask_create.py

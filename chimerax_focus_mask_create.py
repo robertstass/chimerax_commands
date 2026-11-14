@@ -1,0 +1,301 @@
+"""Make TWO soft masks per shape: shape alone, and shape OR original mask.
+
+Works with auto-focus ellipsoids, Map Eraser spheres and closed ChimeraX
+'shape' command surfaces.  Shared softening implementation:
+    chimerax_custom_utils.mask_utils.soften_binary
+
+    focus mask create #1 shapes #15.1-3,6-7 width 12 saveMasks true
+
+If saving, by default only the LAST shape's combined volume remains open
+(keepOneModel true). All requested output files are still written.
+"""
+
+from dataclasses import dataclass
+from pathlib import Path
+import os
+import re
+import numpy as np
+from chimerax_custom_utils.mask_utils import soften_binary
+
+
+@dataclass
+class Ellipsoid:
+    center: np.ndarray
+    axes: np.ndarray
+
+
+def _descendants(session, root):
+    rid = root.id
+    return [m for m in session.models.list()
+            if getattr(m, 'id', None) is not None and m.id[:len(rid)] == rid]
+
+
+def _shape_ellipsoid(model):
+    radii = getattr(model, 'auto_focus_shape_radii', None)
+    if radii is None:
+        radius = getattr(model, 'radius', None)
+        if radius is not None and np.isscalar(radius):
+            radii = (float(radius),) * 3
+    if radii is None:
+        return None
+    radii = np.asarray(radii, dtype=float)
+    if radii.shape != (3,) or not np.all(np.isfinite(radii)) or np.any(radii <= 0):
+        raise ValueError('Invalid ellipsoid radii for #%s' % model.id_string)
+    p = np.asarray(model.scene_position.matrix, dtype=float)
+    axes = p[:, :3] @ np.diag(radii)
+    if abs(np.linalg.det(axes)) < 1e-10:
+        raise ValueError('Singular scene transform for #%s' % model.id_string)
+    return Ellipsoid(p[:, 3], axes)
+
+
+def _grid_scene_transform(volume):
+    grid = volume.data
+    origin = np.asarray(grid.ijk_to_xyz((0, 0, 0)), dtype=float)
+    basis = np.column_stack([
+        np.asarray(grid.ijk_to_xyz(tuple(int(k == i) for k in range(3))), dtype=float) - origin
+        for i in range(3)])
+    pose = np.asarray(volume.scene_position.matrix, dtype=float)
+    return pose[:, :3] @ origin + pose[:, 3], pose[:, :3] @ basis
+
+
+def _raster_ellipsoid(shape_zyx, world_origin, world_basis, ellipsoid, chunk_depth=16):
+    mask = np.zeros(shape_zyx, dtype=bool)
+    inv = np.linalg.inv(world_basis)
+    centre_index = inv @ (ellipsoid.center - world_origin)
+    extent = np.linalg.norm(inv @ ellipsoid.axes, axis=1)
+    lo = np.maximum(0, np.floor(centre_index - extent - 1).astype(int))
+    hi = np.minimum(np.array(shape_zyx[::-1])-1,
+                    np.ceil(centre_index + extent + 1).astype(int))
+    if np.any(lo > hi):
+        return mask
+    transform = np.linalg.solve(ellipsoid.axes, world_basis)
+    metric = transform.T @ transform
+    x = np.arange(lo[0], hi[0]+1)[None, None, :] - centre_index[0]
+    y = np.arange(lo[1], hi[1]+1)[None, :, None] - centre_index[1]
+    for z0 in range(lo[2], hi[2]+1, chunk_depth):
+        z1 = min(hi[2]+1, z0+chunk_depth)
+        z = np.arange(z0, z1)[:, None, None] - centre_index[2]
+        q = (metric[0, 0]*x*x + metric[1, 1]*y*y + metric[2, 2]*z*z
+             + 2*metric[0, 1]*x*y + 2*metric[0, 2]*x*z
+             + 2*metric[1, 2]*y*z)
+        mask[z0:z1, lo[1]:hi[1]+1, lo[0]:hi[0]+1] |= (q <= 1.0)
+    return mask
+
+
+def _raster_surface(session, volume, surface):
+    """ChimeraX native surface rasterization, for shape-command models.
+
+    Uses a temporary, off-screen mask volume on the EXACT source map grid.
+    The surface must enclose a volume: open sheets may give undefined interiors.
+    """
+    from chimerax.mask.maskcommand import ones_mask
+    generated = ones_mask(session, [surface], on_grid=volume, full_map=True)
+    if not generated:
+        raise ValueError('ChimeraX could not voxelize surface #%s' % surface.id_string)
+    temp = generated[0]
+    try:
+        binary = np.asarray(temp.data.matrix()) >= 0.5
+        return binary.copy()
+    finally:
+        session.models.close([temp])
+
+
+def _parse_model_ids(text):
+    """#15, #15.1-3,6-7, #15.1,#16.2 and #15.1,15.3."""
+    from chimerax.core.errors import UserError
+    text = text.replace(' ', '')
+    if not text.startswith('#'):
+        raise UserError('shapes must begin with a model ID, e.g. #15.1-3,6-7')
+    out, parent = [], None
+    for token in text.split(','):
+        match = re.fullmatch(r'(#?\d+(?:\.\d+)*)(?:-(#?\d+(?:\.\d+)*))?', token)
+        if not match:
+            raise UserError('Invalid shape specifier %s' % token)
+        start, end = match.groups()
+        if start.startswith('#'):
+            parts = tuple(map(int, start[1:].split('.')))
+            parent = parts[:-1]
+        else:
+            if parent is None:
+                raise UserError('Missing model prefix in %s' % token)
+            parts = parent + tuple(map(int, start.split('.')))
+        if end is None:
+            out.append(parts)
+            continue
+        end_parts = tuple(map(int, end.lstrip('#').split('.')))
+        if len(end_parts) == 1:
+            end_parts = parts[:-1] + end_parts
+        if end_parts[:-1] != parts[:-1] or end_parts[-1] < parts[-1]:
+            raise UserError('Invalid shape range %s' % token)
+        if end_parts[-1] - parts[-1] > 10000:
+            raise UserError('Range too large: %s' % token)
+        out.extend(parts[:-1] + (i,) for i in range(parts[-1], end_parts[-1]+1))
+    return list(dict.fromkeys(out))
+
+
+def _is_shape(model):
+    if hasattr(model, 'auto_focus_shape_radii'):
+        return True
+    if getattr(model, 'radius', None) is not None:
+        return True
+    # Generic closed shape created by the ChimeraX `shape` command.
+    from chimerax.core.models import Surface
+    return isinstance(model, Surface) and getattr(model, 'vertices', None) is not None \
+        and getattr(model, 'triangles', None) is not None and len(model.triangles) > 0
+
+
+def _resolve_shapes(session, spec):
+    from chimerax.core.errors import UserError
+    by_id = {m.id: m for m in session.models.list() if getattr(m, 'id', None) is not None}
+    found = {}
+    for model_id in _parse_model_ids(spec):
+        model = by_id.get(model_id)
+        if model is None:
+            raise UserError('Shape model #%s not found' % '.'.join(map(str, model_id)))
+        # Parent root means all child shapes; exact child means that shape only.
+        for m in _descendants(session, model):
+            if _is_shape(m):
+                found[m.id] = m
+    if not found:
+        raise UserError('No shape surfaces found for %s' % spec)
+    return [found[i] for i in sorted(found)]
+
+
+def _grid_like(source, values, name):
+    from chimerax.map_data import ArrayGridData
+    g = source.data
+    return ArrayGridData(np.asarray(values, dtype=np.float32), origin=g.origin,
+                         step=g.step, cell_angles=g.cell_angles,
+                         rotation=g.rotation, symmetries=g.symmetries, name=name)
+
+
+def _new_volume(session, source, data, name):
+    from chimerax.map import volume_from_grid_data
+    v = volume_from_grid_data(_grid_like(source, data, name), session,
+                              style='surface', show_dialog=False)
+    v.scene_position = source.scene_position
+    v.display = False
+    return v
+
+
+def _save_volume(session, volume, path):
+    from chimerax.core.commands import run
+    # ChimeraX command parser accepts quoted Windows/Unix paths.
+    qpath = '"' + str(path).replace('\\', '\\\\').replace('"', '\\"') + '"'
+    run(session, 'save %s format mrc models #%s' % (qpath, volume.id_string))
+
+
+def _paths(source, model, file_root, sphere_append, full_append):
+    if file_root is None:
+        original = getattr(source, 'path', None)
+        if not original:
+            raise ValueError('Input mask has no source path: set fileRoot when saving')
+        stem = os.path.splitext(original)[0]
+    else:
+        root, ext = os.path.splitext(file_root)
+        stem = root if ext.lower() in ('.mrc', '.map') else file_root
+    model_suffix = '_shape_' + '_'.join(map(str, model.id))
+    return Path(stem + model_suffix + sphere_append + '.mrc'), \
+           Path(stem + model_suffix + full_append + '.mrc')
+
+
+def focus_mask_create(session, mask, shapes, level=0.5, extend=0.0, width=12.,
+                      save_masks=False, file_root=None, sphere_append='_sphere',
+                      full_append='_plus_sphere', keep_one_model=None,
+                      keep_models=False):
+    """Two independent outputs per selected shape, optionally written to MRC.
+
+    Retention policy:
+      saveMasks true (default): retain LAST combined volume only
+      saveMasks false (default): retain all results for interactive inspection
+      keepOneModel false: close everything after save
+      keepModels true: retain all results (overrides keepOneModel)
+    """
+    from chimerax.core.errors import UserError
+    if len(mask) != 1:
+        raise UserError('Supply one mask map')
+    if not (np.isfinite(level) and np.isfinite(width) and np.isfinite(extend)
+            and 0 <= level <= 1 and width >= 0):
+        raise UserError('level must be 0..1, width >= 0, extend finite')
+    source = mask[0]
+    if keep_one_model is None:
+        keep_one_model = bool(save_masks)
+    if keep_models:
+        keep_one_model = False
+    models = _resolve_shapes(session, shapes)
+    origin, basis = _grid_scene_transform(source)
+    raw = source.data.matrix()
+    original = np.asarray(raw >= level)
+    voxel_lengths = np.linalg.norm(basis, axis=0)[::-1]
+    outputs = []
+    last_kept = None
+    written = set()
+    for j, model in enumerate(models, 1):
+        session.logger.status('Focus masks %d/%d: #%s' %
+                              (j, len(models), model.id_string), log=True)
+        p_shape = p_combined = None
+        if save_masks:
+            p_shape, p_combined = _paths(source, model, file_root,
+                                          sphere_append, full_append)
+            if str(p_shape) in written or str(p_combined) in written:
+                raise UserError('Output paths collide for #%s' % model.id_string)
+            written.update((str(p_shape), str(p_combined)))
+        spec = _shape_ellipsoid(model)
+        occupied = (_raster_ellipsoid(raw.shape, origin, basis, spec)
+                    if spec is not None else _raster_surface(session, source, model))
+        if not np.any(occupied):
+            raise UserError('Shape #%s has no voxels within mask grid' % model.id_string)
+        shape_data = soften_binary(occupied, width=width, extend=extend,
+                                   voxel_lengths=voxel_lengths)
+        shape_volume = _new_volume(session, source, shape_data,
+                                   'Focus #%s shape' % model.id_string)
+        del shape_data
+        try:
+            if save_masks:
+                _save_volume(session, shape_volume, p_shape)
+        finally:
+            if not keep_models and not keep_one_model and save_masks:
+                session.models.close([shape_volume])
+        occupied |= original
+        combined_data = soften_binary(occupied, width=width, extend=extend,
+                                      voxel_lengths=voxel_lengths)
+        combined_volume = _new_volume(session, source, combined_data,
+                                     'Focus #%s plus original' % model.id_string)
+        del combined_data, occupied
+        if save_masks:
+            _save_volume(session, combined_volume, p_combined)
+        if keep_models or not save_masks and not keep_one_model:
+            outputs.append((shape_volume, combined_volume))
+        elif keep_one_model:
+            if last_kept is not None:
+                session.models.close(list(last_kept))
+            last_kept = (shape_volume, combined_volume)
+            outputs.append(last_kept)
+        else:
+            session.models.close([combined_volume])
+            outputs.append((None, None))
+        if save_masks:
+            session.logger.info('Saved shape #%s: %s ; %s' %
+                                (model.id_string, p_shape, p_combined))
+    session.logger.info('Focus mask create: %d shape(s), %d output files%s' %
+                        (len(models), 2*len(models) if save_masks else 0,
+                         '; one combined volume kept' if keep_one_model else ''))
+    return outputs
+
+
+def register_command(logger):
+    from chimerax.core.commands import CmdDesc, register, FloatArg, StringArg, BoolArg
+    from chimerax.map import MapsArg
+    desc = CmdDesc(required=[('mask', MapsArg)],
+                   keyword=[('shapes', StringArg), ('level', FloatArg),
+                            ('extend', FloatArg), ('width', FloatArg),
+                            ('save_masks', BoolArg), ('file_root', StringArg),
+                            ('sphere_append', StringArg), ('full_append', StringArg),
+                            ('keep_one_model', BoolArg), ('keep_models', BoolArg)],
+                   required_arguments=['shapes'],
+                   synopsis='Create two independent soft masks for each selected focus shape')
+    register('focus mask create', desc, focus_mask_create, logger=logger)
+
+
+if 'session' in globals() and hasattr(session, 'logger'):
+    register_command(session.logger)

@@ -1,95 +1,84 @@
 #Commands to add extra functionality to ChimeraX.
 #Written by Robert Stass, Bowden group, STRUBI/OPIC (2025)
 
-import os
+"""
+Load at startup with `open /path/to/chimerax_soft_edge_mask.py`.
+The repository directory must be importable so that
+`chimerax_custom_utils.mask_utils` can be found.
+"""
+
 import numpy as np
-from scipy.ndimage import distance_transform_edt, binary_dilation
+from chimerax_custom_utils.mask_utils import soften_binary
 
 
-def extend_and_soften_mask(img_in, ini_threshold, extend_ini_mask, width_soft_mask_edge):
-    # Initialize the mask output array
-    img_in = np.asarray(img_in)
-    msk_out = np.zeros_like(img_in, dtype=float)
+def extend_and_soften_mask(img_in, ini_threshold, extend_ini_mask,
+                           width_soft_mask_edge, voxel_lengths=(1., 1., 1.)):
+    """Backward-compatible wrapper around the shared utility.
 
-    # Calculate initial binary mask based on density threshold
-    msk_out[img_in >= ini_threshold] = 1.0
-
-    # Extend or shrink the initial binary mask
-    if extend_ini_mask != 0.0:
-
-        extend_size = int(np.abs(np.ceil(extend_ini_mask)))
-        mask_dilated = binary_dilation(msk_out, iterations=extend_size).astype(
-            float) if extend_ini_mask > 0 else binary_dilation(~msk_out.astype(bool), iterations=extend_size)
-
-        distances = distance_transform_edt(1 - msk_out if extend_ini_mask > 0 else msk_out)
-        within_extend_distance = distances <= extend_ini_mask
-        msk_out[within_extend_distance] = 1.0 if extend_ini_mask > 0 else 0.0
-
-    # Add a soft edge to the mask if width_soft_mask_edge is specified
-    if width_soft_mask_edge > 0.0:
-
-        # Calculate distances to nearest "1" in the mask for the soft edge
-        distances = distance_transform_edt(1 - msk_out)
-        mask_edge = distances <= width_soft_mask_edge
-
-        # Calculate the soft edge using a raised cosine function
-        mask_soft = np.zeros_like(msk_out)
-        mask_soft[mask_edge] = 0.5 + 0.5 * np.cos(np.pi * distances[mask_edge] / width_soft_mask_edge)
-
-        # Apply the soft edge
-        msk_out[mask_edge] = mask_soft[mask_edge]
-
-    return msk_out
+    `img_in` is a density array in (k, j, i) order.  Voxel lengths are also
+    given in (k, j, i) order.  `width` and `extend` are in mean-voxel units.
+    """
+    binary = np.asarray(img_in) >= ini_threshold
+    return soften_binary(binary, width=width_soft_mask_edge,
+                         extend=extend_ini_mask, voxel_lengths=voxel_lengths)
 
 
-def soft_edge_mask(session, mask, level=0.5, extend=0, width=12):
+def _voxel_lengths_kji(grid):
+    """Actual lengths of the three grid-index basis vectors, in k,j,i order."""
+    origin = np.asarray(grid.ijk_to_xyz((0, 0, 0)), dtype=float)
+    lengths_ijk = [
+        np.linalg.norm(np.asarray(grid.ijk_to_xyz(tuple(int(a == b)
+                           for a in range(3))), dtype=float) - origin)
+        for b in range(3)
+    ]
+    return tuple(reversed(lengths_ijk))
+
+
+def soft_edge_mask(session, mask, level=0.5, extend=0., width=12.):
+    from chimerax.core.errors import UserError
     from chimerax.map_data import ArrayGridData
     from chimerax.map import volume_from_grid_data
 
+    volume = mask[0] if isinstance(mask, (list, tuple)) else mask
+    if volume is None:
+        raise UserError('Please specify a mask volume')
+    if not (np.isfinite(level) and np.isfinite(extend) and np.isfinite(width)
+            and width >= 0):
+        raise UserError('level and extend must be finite; width must be >= 0')
 
-    ini_threshold = level
-    extend_ini_mask = extend
-    width_soft_edge = width
+    grid = volume.data
+    session.logger.status('Binarizing map at threshold %.3g...' % level, log=True)
+    if extend:
+        session.logger.status('%s mask by %.3g px...' %
+                              ('Extending' if extend > 0 else 'Shrinking', abs(extend)),
+                              log=True)
+    if width:
+        session.logger.status('Adding raised-cosine edge of %.3g px...' % width,
+                              log=True)
 
-    session.logger.status("Binarize map at a threshold level of %.1f..." % (ini_threshold), log=True)
-
-    if extend_ini_mask != 0.0:
-        action = "Extending" if extend_ini_mask > 0 else "Shrinking"
-        session.logger.status("%s initial binary mask by %.1fpx..." % (action, extend_ini_mask), log=True)
-
-    if width_soft_edge > 0.0:
-        session.logger.status("Adding a soft edge (of %.1fpx) to the mask..." % width_soft_edge, log=True)
-
-    if hasattr(mask, '__iter__'): #if list of volumes
-        input_mask_data = mask[0].data
-    else:
-        input_mask_data = mask.data
-    m = input_mask_data.matrix()
-    softmask = extend_and_soften_mask(m, ini_threshold, extend_ini_mask, width_soft_edge)
-    new_mask = ArrayGridData(softmask, origin=input_mask_data.origin, step=input_mask_data.step, cell_angles=input_mask_data.cell_angles, rotation=input_mask_data.rotation, symmetries=input_mask_data.symmetries)
-    v = volume_from_grid_data(new_mask, session)
-    return v
-
-
-
+    softened = extend_and_soften_mask(
+        grid.matrix(), level, extend, width,
+        voxel_lengths=_voxel_lengths_kji(grid))
+    new_grid = ArrayGridData(
+        softened, origin=grid.origin, step=grid.step,
+        cell_angles=grid.cell_angles, rotation=grid.rotation,
+        symmetries=grid.symmetries,
+        name='Soft edge mask of %s' % volume.name)
+    output = volume_from_grid_data(new_grid, session)
+    output.scene_position = volume.scene_position
+    return output
 
 
 def register_command(logger):
-    from chimerax.core.commands import CmdDesc, register, ModelArg, FloatArg, IntArg, StringArg, BoolArg
+    from chimerax.core.commands import CmdDesc, register, FloatArg
     from chimerax.map import MapsArg
-    from chimerax.atomic import AtomsArg
-    from chimerax.map import molmap
-
-    desc = molmap.register_molmap_command
 
     desc = CmdDesc(
         required=[('mask', MapsArg)],
-        keyword=[('extend', FloatArg),
-                ('level', FloatArg),
-                ('width', FloatArg)],
-        required_arguments=['mask'],
-        synopsis='Binaraize a map, extend it and apply a raised cosine soft edge.')
+        keyword=[('extend', FloatArg), ('level', FloatArg), ('width', FloatArg)],
+        synopsis='Threshold a mask, extend/shrink, and apply a raised-cosine soft edge.')
     register('soft edge mask', desc, soft_edge_mask, logger=logger)
 
 
-register_command(session.logger)
+if 'session' in globals() and hasattr(session, 'logger'):
+    register_command(session.logger)
