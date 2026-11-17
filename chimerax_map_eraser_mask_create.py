@@ -8,7 +8,7 @@ def next_lowest_model_id(session):
     return int(float(lowest_unused_model_id))+1
 
 def map_eraser_mask_create(session, mask, sphere, save_masks=True, file_root=None, sphere_append='_sphere', full_append='_plus_sphere', extend=0.0, width=12):
-    session.logger.warning("SCRIPT DEPRECIATED. Use 'focus mask create' instead.")
+    session.logger.warning("SCRIPT DEPRECATED. Use 'focus mask create' instead.")
     return
 
     center = sphere.scene_position.origin()

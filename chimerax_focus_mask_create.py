@@ -15,7 +15,7 @@ from pathlib import Path
 import os
 import re
 import numpy as np
-from chimerax_custom_utils.mask_utils import soften_binary
+from chimerax_custom_utils.mask_utils import soften_binary, soften_binary_cropped, soft_input_note
 
 
 @dataclass
@@ -134,6 +134,8 @@ def _parse_model_ids(text):
 
 
 def _is_shape(model):
+    if getattr(model, 'auto_focus_not_shape', False):
+        return False        # mesh panels, normals arrows, vertex debug markers
     if hasattr(model, 'auto_focus_shape_radii'):
         return True
     if getattr(model, 'radius', None) is not None:
@@ -199,10 +201,10 @@ def _paths(source, model, file_root, sphere_append, full_append):
            Path(stem + model_suffix + full_append + '.mrc')
 
 
-def focus_mask_create(session, mask, shapes, level=0.5, extend=0.0, width=12.,
-                      save_masks=False, file_root=None, sphere_append='_sphere',
-                      full_append='_plus_sphere', keep_one_model=None,
-                      keep_models=False):
+def focus_mask_create(session, mask, shapes, level=0.95, extend=0.0, width=12.,
+                      save_masks=False, file_root=None, sphere_append='_shape_only',
+                      full_append='_plus_shape', keep_one_model=None,
+                      keep_models=False, keep_soft=False):
     """Two independent outputs per selected shape, optionally written to MRC.
 
     Retention policy:
@@ -210,6 +212,15 @@ def focus_mask_create(session, mask, shapes, level=0.5, extend=0.0, width=12.,
       saveMasks false (default): retain all results for interactive inspection
       keepOneModel false: close everything after save
       keepModels true: retain all results (overrides keepOneModel)
+
+    The input mask enters the union in one of two ways:
+      keepSoft false (default): binarized at 'level' then given extend/width like the
+        shapes.  For an already-soft mask binarizing at 0.5 would dilate it by about
+        half the width of its own edge, hence the high default level (0.95 gives
+        about 0.14 x edge width).
+      keepSoft true: the mask values (clipped to 0..1) are used untouched, so the
+        original edge is preserved exactly and level, extend and width apply only
+        to the shapes.
     """
     from chimerax.core.errors import UserError
     if len(mask) != 1:
@@ -225,11 +236,24 @@ def focus_mask_create(session, mask, shapes, level=0.5, extend=0.0, width=12.,
     models = _resolve_shapes(session, shapes)
     origin, basis = _grid_scene_transform(source)
     raw = source.data.matrix()
-    original = np.asarray(raw >= level)
+    if keep_soft:
+        original = None
+    else:
+        original = np.asarray(raw >= level)
+        note = soft_input_note(raw, level)
+        if note:
+            session.logger.warning(note + ' Or use keepSoft true to keep the original values untouched.')
     voxel_lengths = np.linalg.norm(basis, axis=0)[::-1]
     outputs = []
     last_kept = None
     written = set()
+    # Only the last result is ever kept in this mode, so earlier shapes are just
+    # rasterized and checked; building their two full-size volumes is skipped.
+    only_last = keep_one_model and not save_masks and not keep_models
+    # For extend >= 0, soften(shape | original) == max(soften(shape), soften(original))
+    # exactly (the raised cosine is monotonic in distance, and extension commutes
+    # with union), so the expensive whole-object distance transform is done once.
+    soft_original = None
     for j, model in enumerate(models, 1):
         session.logger.status('Focus masks %d/%d: #%s' %
                               (j, len(models), model.id_string), log=True)
@@ -245,8 +269,14 @@ def focus_mask_create(session, mask, shapes, level=0.5, extend=0.0, width=12.,
                     if spec is not None else _raster_surface(session, source, model))
         if not np.any(occupied):
             raise UserError('Shape #%s has no voxels within mask grid' % model.id_string)
-        shape_data = soften_binary(occupied, width=width, extend=extend,
-                                   voxel_lengths=voxel_lengths)
+        if only_last and j < len(models):
+            outputs.append((None, None))
+            continue
+        sl, local = soften_binary_cropped(occupied, width=width, extend=extend,
+                                          voxel_lengths=voxel_lengths)
+        shape_data = np.zeros(raw.shape, dtype=np.float32)
+        if sl is not None:
+            shape_data[sl] = local
         shape_volume = _new_volume(session, source, shape_data,
                                    'Focus #%s shape' % model.id_string)
         del shape_data
@@ -256,9 +286,20 @@ def focus_mask_create(session, mask, shapes, level=0.5, extend=0.0, width=12.,
         finally:
             if not keep_models and not keep_one_model and save_masks:
                 session.models.close([shape_volume])
-        occupied |= original
-        combined_data = soften_binary(occupied, width=width, extend=extend,
-                                      voxel_lengths=voxel_lengths)
+        if keep_soft or extend >= 0:
+            if soft_original is None:
+                if keep_soft:
+                    soft_original = np.clip(raw, 0.0, 1.0).astype(np.float32)
+                else:
+                    soft_original = soften_binary(original, width=width, extend=extend,
+                                                  voxel_lengths=voxel_lengths)
+            combined_data = soft_original.copy()
+            if sl is not None:
+                np.maximum(combined_data[sl], local, out=combined_data[sl])
+        else:       # shrinking does not commute with union: do it the long way
+            occupied |= original
+            combined_data = soften_binary(occupied, width=width, extend=extend,
+                                          voxel_lengths=voxel_lengths)
         combined_volume = _new_volume(session, source, combined_data,
                                      'Focus #%s plus original' % model.id_string)
         del combined_data, occupied
@@ -291,7 +332,8 @@ def register_command(logger):
                             ('extend', FloatArg), ('width', FloatArg),
                             ('save_masks', BoolArg), ('file_root', StringArg),
                             ('sphere_append', StringArg), ('full_append', StringArg),
-                            ('keep_one_model', BoolArg), ('keep_models', BoolArg)],
+                            ('keep_one_model', BoolArg), ('keep_models', BoolArg),
+                            ('keep_soft', BoolArg)],
                    required_arguments=['shapes'],
                    synopsis='Create two independent soft masks for each selected focus shape')
     register('focus mask create', desc, focus_mask_create, logger=logger)

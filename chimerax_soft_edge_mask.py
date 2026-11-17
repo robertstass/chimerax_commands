@@ -8,7 +8,7 @@ The repository directory must be importable so that
 """
 
 import numpy as np
-from chimerax_custom_utils.mask_utils import soften_binary
+from chimerax_custom_utils.mask_utils import soften_binary, grid_voxel_lengths_kji, soft_input_note
 
 
 def extend_and_soften_mask(img_in, ini_threshold, extend_ini_mask,
@@ -19,22 +19,17 @@ def extend_and_soften_mask(img_in, ini_threshold, extend_ini_mask,
     given in (k, j, i) order.  `width` and `extend` are in mean-voxel units.
     """
     binary = np.asarray(img_in) >= ini_threshold
+    # strict=True is RELION's convention (relion_mask_create / autoMask): a voxel is
+    # added/removed only if its distance is strictly less than the extend distance.
     return soften_binary(binary, width=width_soft_mask_edge,
-                         extend=extend_ini_mask, voxel_lengths=voxel_lengths)
+                         extend=extend_ini_mask, voxel_lengths=voxel_lengths,
+                         strict=True)
 
 
-def _voxel_lengths_kji(grid):
-    """Actual lengths of the three grid-index basis vectors, in k,j,i order."""
-    origin = np.asarray(grid.ijk_to_xyz((0, 0, 0)), dtype=float)
-    lengths_ijk = [
-        np.linalg.norm(np.asarray(grid.ijk_to_xyz(tuple(int(a == b)
-                           for a in range(3))), dtype=float) - origin)
-        for b in range(3)
-    ]
-    return tuple(reversed(lengths_ijk))
+_voxel_lengths_kji = grid_voxel_lengths_kji     # kept for backward compatibility
 
 
-def soft_edge_mask(session, mask, level=0.5, extend=0., width=12.):
+def soft_edge_mask(session, mask, level=0.95, extend=0., width=12.):
     from chimerax.core.errors import UserError
     from chimerax.map_data import ArrayGridData
     from chimerax.map import volume_from_grid_data
@@ -47,6 +42,9 @@ def soft_edge_mask(session, mask, level=0.5, extend=0., width=12.):
         raise UserError('level and extend must be finite; width must be >= 0')
 
     grid = volume.data
+    note = soft_input_note(grid.matrix(), level)
+    if note:
+        session.logger.warning(note)
     session.logger.status('Binarizing map at threshold %.3g...' % level, log=True)
     if extend:
         session.logger.status('%s mask by %.3g px...' %

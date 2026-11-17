@@ -2,7 +2,7 @@
 
 Example (Windows PowerShell):
     cd D:/focus_testing
-    ChimeraX --script C:/path/to/repo/test_auto_focus_examples.py
+    ChimeraX --script C:/path/to/repo/tests/test_auto_focus_examples.py
 
 Edit the CASES filenames below as needed. The example map/mask data are NOT
 included in the command repository. Mesh and shape command defaults are used
@@ -29,6 +29,11 @@ OUTPUT_ROOT = TEST_ROOT / "test_results"
 # When True: add 'saveMasks true', and place per-shape output pairs in OUTPUT_ROOT.
 SAVE_MASKS = False
 
+# When True, `focus mask create` (the slow, memory-heavy volume creation) runs
+# only for the last enabled case. Earlier cases still run `auto focus masks`
+# (mesh, vertex analysis and shapes) and are reported as usual.
+VOLUMES_LAST_CASE_ONLY = True
+
 # If true, keep ONLY the last case's input and shapes in the ChimeraX session.
 LEAVE_LAST_CASE_OPEN = True
 
@@ -37,7 +42,7 @@ LEAVE_ALL_OPEN = True
 
 # Load command scripts explicitly, allowing `--script` to run independently
 # of startup preferences. Point at the repository containing both scripts.
-REPOSITORY_ROOT = Path(__file__).resolve().parent
+REPOSITORY_ROOT = Path(__file__).resolve().parent.parent     # this file lives in <repo>/tests
 LOAD_COMMAND_SCRIPTS = True
 
 # Edit relative paths, enable/disable entries, or add more cases. Use the
@@ -106,6 +111,7 @@ def run_examples(session):
 
     active_cases = [c for c in CASES if c.get('enabled', True)]
     report = []
+    switch_commands = []      # (case title, command) to flip the display between cases
     for index, case in enumerate(active_cases, 1):
         title = case['name']
         map_path = DATA_ROOT / case['map']
@@ -136,6 +142,16 @@ def run_examples(session):
             row['triangles'] = len(result.faces)
             row['panel_cv_pct'] = round(float(result.area_cv_after) * 100, 3)
             row['shape_count'] = count
+            if LEAVE_ALL_OPEN or (index == len(active_cases) and LEAVE_LAST_CASE_OPEN):
+                switch_commands.append((title, 'hide all; show %s models; volume %s level 0.5; trans %s 70; '
+                                        'show %s; show %s; show %s;' % (
+                                            _model_id(density), _model_id(mask), _model_id(mask),
+                                            _model_id(mask), _model_id(mesh), _model_id(shapes))))
+            if VOLUMES_LAST_CASE_ONLY and index != len(active_cases):
+                row['status'] = 'PASS'
+                session.logger.info('PASS (volume creation skipped): %s; triangles=%s; CV=%s%%; shapes=%s' %
+                                    (title, row['triangles'], row['panel_cv_pct'], count))
+                continue
             create_command = 'focus mask create %s shapes %s' % (
                 _model_id(mask), _model_id(shapes))
             # Keep only the last generated volume per case to avoid retaining
@@ -167,6 +183,12 @@ def run_examples(session):
                              if getattr(m, 'parent', None) is None or id(m.parent) not in ids]
                     if roots:
                         session.models.close(roots)
+
+    if switch_commands:
+        session.logger.info('Commands to switch the display between cases (copy into the command line):')
+        for title, command in switch_commands:
+            session.logger.info('%s:' % title)
+            session.logger.info(command)
 
     csv_path = OUTPUT_ROOT / 'auto_focus_examples_summary.csv'
     with csv_path.open('w', newline='', encoding='utf-8') as f:

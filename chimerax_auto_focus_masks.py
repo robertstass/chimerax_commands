@@ -99,9 +99,35 @@ class RayMask:
             raise ValueError('sampleStep must be positive')
         if self.max_radius / self.sample_step > 5000:
             raise ValueError('Too many radial samples. Increase sampleStep')
-        self.r_samples = np.linspace(0.0, self.max_radius,
-                                     int(math.ceil(self.max_radius / self.sample_step)) + 1)
+        n_full = int(math.ceil(self.max_radius / self.sample_step))
+        delta = self.max_radius / n_full
+        # Same sample positions as sampling out to the far corner of the map, but
+        # stopping at the extent of the mask, so results are unchanged.
+        n_used = min(n_full, int(math.ceil(self._mask_extent(voxel_lengths) / delta)))
+        self.r_samples = delta * np.arange(n_used + 1)
+        self.max_radius = float(self.r_samples[-1])
         self.center_value = float(self.sample_values(self.center[None, :])[0])
+
+    def _mask_extent(self, voxel_lengths):
+        """Radius beyond which no ray can find mask (bounding box corners + margin).
+        Rays are only sampled out to here instead of to the far corner of the
+        map, which is much shorter for an object sitting in a large box."""
+        inside = self.values >= self.level
+        lo, hi = [], []
+        for axis in range(3):
+            other = tuple(a for a in range(3) if a != axis)
+            hit = np.flatnonzero(inside.any(axis=other))
+            if len(hit) == 0:
+                return float('inf')          # no mask: keep the old error path
+            lo.append(hit[0])
+            hi.append(hit[-1])
+        # array axes are k,j,i; basis columns are i,j,k
+        lo, hi = lo[::-1], hi[::-1]
+        corners = np.array([[(lo, hi)[(c >> a) & 1][a] for a in range(3)] for c in range(8)], float)
+        xyz = self.origin + corners @ self.basis.T
+        # +3 voxels: trilinear crossings lie up to one voxel outside the last voxel
+        # above the level, and the sampling grid needs a closing step.
+        return float(np.max(np.linalg.norm(xyz - self.center, axis=1))) + 3.0 * float(np.max(voxel_lengths)) + 2.0 * self.sample_step
 
     @classmethod
     def from_volume(cls, volume, level=0.5, sample_step=None):
@@ -163,6 +189,8 @@ class MeshResult:
     initial_vertices: np.ndarray
     optimizer_success: bool
     optimizer_message: str
+    center: np.ndarray = None       # symmetry centre (scene coordinates)
+    rotations: np.ndarray = None    # (G,3,3) point-group rotations about centre
 
 
 def _unique_orbit(point, rotations, tol=1e-7):
@@ -215,20 +243,16 @@ def _seed_directions(rotations, fixed, count, phase):
                                   np.sqrt(1.0-z*z)*np.sin(angle), z))
     chosen = []
     all_points = np.asarray(fixed)
+    # Orbits of all candidates at once: (candidates, |G|, 3).
+    cand_orbits = np.einsum('gij,cj->cgi', rotations, candidates)
     for k in range(count):
         tree = cKDTree(all_points)
         # A candidate's entire orbit must be sufficiently far from existing vertices.
-        # This choice is deterministic; ties are resolved by candidate index.
-        best_score = -1.
-        best_orbit = None
-        best_dir = None
-        for i, p in enumerate(candidates):
-            orbit = np.einsum('gij,j->gi', rotations, p)
-            min_dist = float(np.min(tree.query(orbit, k=1)[0]))
-            if min_dist > best_score:
-                best_score, best_orbit, best_dir = min_dist, orbit, p
-        chosen.append(best_dir)
-        all_points = np.vstack((all_points, best_orbit))
+        # Deterministic: np.argmax takes the lowest candidate index among ties.
+        dist = tree.query(cand_orbits.reshape(-1, 3), k=1)[0].reshape(len(candidates), -1)
+        best = int(np.argmax(dist.min(axis=1)))
+        chosen.append(candidates[best])
+        all_points = np.vstack((all_points, cand_orbits[best]))
         # Avoid exact reuse, though a fixed candidate reused after placing its orbit
         # would score ~0, so this is mainly a determinism precaution.
     return unit(np.array(chosen))
@@ -320,6 +344,120 @@ def _unit_assignments(vertices, faces, symmetry, rotations, center=None):
     return units
 
 
+# ---------------------------------------------------------------------------
+# Mesh coarseness in real units.
+#
+# For (nearly) equilateral panels with neighbouring panel CENTRES a distance s
+# apart, the edge length is sqrt(3)*s and the panel area (3*sqrt(3)/4)*s^2.
+# So   total panels = surface area / (1.299 * s^2),   independent of symmetry,
+# pixel size and mask complexity.  Shapes sit on panel centres, so s is the
+# approximate centre-to-centre spacing of the shapes.
+# ---------------------------------------------------------------------------
+
+AREA_PER_SPACING2 = 3.0 * math.sqrt(3.0) / 4.0
+
+
+def estimate_surface_area(ray_mask, samples=6000):
+    """Area (A^2) of the radial surface the mesh will lie on.
+
+    Uses the same outermost-crossing radii as the mesh (so internal cavities
+    are ignored consistently), triangulated on a fine Fibonacci sphere.  It
+    slightly underestimates rough surfaces, which is the right bias: only
+    features the mesh can follow should count.
+    """
+    idx = np.arange(samples, dtype=float) + 0.5
+    z = 1.0 - 2.0 * idx / samples
+    a = idx * (math.pi * (3.0 - math.sqrt(5.0)))
+    dirs = np.column_stack((np.sqrt(1.0 - z*z) * np.cos(a), np.sqrt(1.0 - z*z) * np.sin(a), z))
+    pts = ray_mask.center + dirs * ray_mask.radii(dirs)[:, None]
+    tri = ConvexHull(dirs).simplices
+    a_, b_, c_ = pts[tri[:, 0]], pts[tri[:, 1]], pts[tri[:, 2]]
+    return float(0.5 * np.sum(np.linalg.norm(np.cross(b_ - a_, c_ - a_), axis=1)))
+
+
+def achievable_panel_counts(symmetry, rotations, limit=2000):
+    """Total triangle counts the symmetric mesher can produce: 2V-4 with
+    V = fixed vertices + |G| per seed.  Coarse steps for large groups."""
+    nfix = len(_fixed_points(symmetry.upper(), rotations))
+    out, k = [], 1
+    while True:
+        f = 2 * (nfix + len(rotations) * k) - 4
+        if f > limit:
+            return out
+        out.append(f)
+        k += 1
+
+
+def panels_for_separation(ray_mask, symmetry, separation, rotations=None):
+    """(panels per symmetry unit, estimated area) for a centre spacing in A."""
+    if separation <= 0:
+        raise ValueError('separation must be positive (Angstroms)')
+    rotations = symmetry_matrices(symmetry.upper()) if rotations is None else rotations
+    area = estimate_surface_area(ray_mask)
+    return area / (AREA_PER_SPACING2 * separation ** 2 * len(rotations)), area
+
+
+def build_mesh_for_separation(ray_mask, symmetry, separation, max_passes=3, **kwargs):
+    """Mesh whose neighbouring panel centres are ~'separation' A apart.
+
+    The area-based estimate (panels = area / (1.299 s^2)) is only a first guess:
+    a coarse polyhedron inscribed in the surface has less area than the smooth
+    surface, so the real spacing is wider than the formula says.  The true
+    spacing is therefore measured on built meshes and the panel count rescaled
+    (spacing ~ panels^-1/2).  These calibration builds skip the (expensive)
+    area regularization, which changes the spacing very little; the mesh size
+    that comes out closest to the request is then built once with full
+    regularization.  Returns (result, area, passes).
+    """
+    rotations = symmetry_matrices(symmetry.upper())
+    panels, area = panels_for_separation(ray_mask, symmetry, separation, rotations)
+    nfix = len(_fixed_points(symmetry.upper(), rotations))
+
+    def mesh_size(p):
+        nseed = max(1, round((p * len(rotations) + 4 - 2 * nfix) / (2 * len(rotations))))
+        return 2 * (nfix + len(rotations) * nseed) - 4
+
+    cheap = dict(kwargs, regularize_iterations=0)
+    best_panels, best_err, tried = None, None, set()
+    for npass in range(1, max_passes + 1):
+        try:
+            result = build_mesh(ray_mask, symmetry=symmetry, panels=panels,
+                                rotations=rotations, **cheap)
+        except ValueError:
+            if best_panels is None:
+                raise
+            break       # a refinement failed; keep the best size so far
+        spacing = mesh_spacing(result)
+        err = abs(math.log(spacing / separation))
+        if best_panels is None or err < best_err:
+            best_panels, best_err = panels, err
+        tried.add(mesh_size(panels))
+        if err < 0.08:
+            break
+        panels = panels * (spacing / separation) ** 2
+        if panels > 500 or mesh_size(panels) in tried:
+            break
+    result = build_mesh(ray_mask, symmetry=symmetry, panels=best_panels,
+                        rotations=rotations, **kwargs)
+    return result, area, npass
+
+
+def mesh_spacing(result):
+    """Median distance between centres of edge-adjacent panels (A)."""
+    owner = {}
+    pairs = []
+    for fi, f in enumerate(result.faces):
+        for c in range(3):
+            a, b = int(f[c]), int(f[(c + 1) % 3])
+            key = (min(a, b), max(a, b))
+            if key in owner:
+                pairs.append((owner[key], fi))
+            else:
+                owner[key] = fi
+    d = [np.linalg.norm(result.centers[i] - result.centers[j]) for i, j in pairs]
+    return float(np.median(d))
+
+
 def build_mesh(ray_mask, symmetry='C1', panels=16, phase=0.0,
                regularize_iterations=30, shape_weight=0.12,
                symmetrize='mean', rotations=None):
@@ -330,8 +468,8 @@ def build_mesh(ray_mask, symmetry='C1', panels=16, phase=0.0,
     """
     symmetry = symmetry.upper()
     rotations = symmetry_matrices(symmetry) if rotations is None else np.asarray(rotations)
-    if panels < 4 or panels > 500:
-        raise ValueError('panels must be between 4 and 500 per symmetry unit')
+    if panels <= 0 or panels * len(rotations) < 4 or panels > 500:
+        raise ValueError('panels must be at least 4 in total and at most 500 per symmetry unit')
     if regularize_iterations < 0 or regularize_iterations > 300:
         raise ValueError('regularizeIterations must be between 0 and 300')
     if symmetrize not in ('mean', 'median', 'max'):
@@ -367,20 +505,49 @@ def build_mesh(ray_mask, symmetry='C1', panels=16, phase=0.0,
         tangent2.append(np.cross(p, a))
     tangent, tangent2 = np.array(tangent), np.array(tangent2)
 
-    def scene_vertices(coeff):
+    n_fixed_groups = len(orbit_indices) - num_seeds
+    seed_groups = orbit_indices[n_fixed_groups:]     # vertex ids of each seed's orbit
+    fixed_groups = orbit_indices[:n_fixed_groups]
+    n_group = len(rotations)
+
+    def _aggregate(r):
+        if symmetrize == 'mean':
+            return np.mean(r)
+        if symmetrize == 'median':
+            return np.median(r)
+        return np.max(r)
+
+    def seed_dirs(coeff):
+        """Directions of every vertex orbit-by-orbit: (S, G, 3)."""
         c = np.asarray(coeff).reshape(-1, 2)
-        seeds = unit(seed0 + c[:,0,None]*tangent + c[:,1,None]*tangent2)
-        dirs, orbits = _build_orbits(fixed, seeds, rotations)
-        r = ray_mask.radii(dirs)
-        for group in orbits:
-            if symmetrize == 'mean':
-                avg = np.mean(r[group])
-            elif symmetrize == 'median':
-                avg = np.median(r[group])
-            else:
-                avg = np.max(r[group])
-            r[group] = avg
-        return ray_mask.center + dirs * r[:,None]
+        seeds = unit(seed0 + c[:, 0, None]*tangent + c[:, 1, None]*tangent2)
+        return unit(np.einsum('gij,sj->sgi', rotations, seeds).reshape(-1, 3)).reshape(-1, n_group, 3)
+
+    def one_seed_dirs(index, c0, c1):
+        """Orbit directions (G, 3) of a single seed with the given coefficients."""
+        seed = unit((seed0[index] + c0*tangent[index] + c1*tangent2[index])[None, :])[0]
+        return unit(np.einsum('gij,j->gi', rotations, seed))
+
+    fixed_dirs = unit(np.asarray(fixed))
+    fixed_r = ray_mask.radii(fixed_dirs)          # constant: the fixed vertices never move
+    for group in fixed_groups:
+        fixed_r[group] = _aggregate(fixed_r[group])
+
+    def radii_of(dirs):
+        """Orbit-symmetrized radii for (S, G, 3) directions."""
+        r = ray_mask.radii(dirs.reshape(-1, 3)).reshape(len(dirs), n_group)
+        for k in range(len(r)):
+            r[k] = _aggregate(r[k])
+        return r
+
+    def assemble(dirs, r):
+        d = np.concatenate((fixed_dirs, dirs.reshape(-1, 3)), axis=0)
+        rr = np.concatenate((fixed_r, r.reshape(-1)))
+        return ray_mask.center + d * rr[:, None]
+
+    def scene_vertices(coeff):
+        dirs = seed_dirs(coeff)
+        return assemble(dirs, radii_of(dirs))
 
     initial_coeff = np.zeros(2*num_seeds)
     initial_vertices = scene_vertices(initial_coeff)
@@ -390,9 +557,8 @@ def build_mesh(ray_mask, symmetry='C1', panels=16, phase=0.0,
     optimizer_success = False
     optimizer_message = 'disabled'
     if regularize_iterations:
-        def loss(coeff):
+        def loss_of(xyz, coeff):
             try:
-                xyz = scene_vertices(coeff)
                 areas, centers, normals, quality = _mesh_geometry(xyz, faces)
             except ValueError:
                 return 1.e8
@@ -408,7 +574,57 @@ def build_mesh(ray_mask, symmetry='C1', panels=16, phase=0.0,
             return (variance + shape_weight*shape_loss + 4*fold_penalty
                     + 0.005*np.mean(np.asarray(coeff)**2))
 
-        opt = minimize(loss, initial_coeff, method='L-BFGS-B',
+        bounds = np.array([(-0.65, 0.65)] * len(initial_coeff))
+        step0 = np.sqrt(np.finfo(float).eps)
+
+        def loss_and_gradient(coeff):
+            """Loss and forward-difference gradient (same steps scipy would use).
+
+            Moving one seed only moves that seed's own orbit of vertices, so each
+            difference re-samples the mask along |G| rays instead of all of them.
+            All the perturbed orbits are sampled in one batch.
+            """
+            coeff = np.asarray(coeff, dtype=float)
+            try:
+                dirs = seed_dirs(coeff)
+                r = radii_of(dirs)
+            except ValueError:          # a ray missed the mask: reject this point
+                return 1.e8, np.zeros(len(coeff))
+            xyz = assemble(dirs, r)
+            f0 = loss_of(xyz, coeff)
+            h = step0 * np.where(coeff >= 0, 1.0, -1.0) * np.maximum(1.0, np.abs(coeff))
+            xh = coeff + h
+            flip = (xh < bounds[:, 0]) | (xh > bounds[:, 1])
+            h[flip] = -h[flip]
+            xh = coeff + h
+            dx = xh - coeff
+            pert_dirs = np.empty((len(coeff), n_group, 3))
+            for q in range(len(coeff)):
+                c2 = coeff[2*(q//2):2*(q//2)+2].copy()
+                c2[q % 2] = xh[q]
+                pert_dirs[q] = one_seed_dirs(q // 2, c2[0], c2[1])
+            try:
+                pert_r = radii_of(pert_dirs)
+            except ValueError:          # rare: evaluate one by one, rejecting failures
+                pert_r = np.full((len(coeff), n_group), np.nan)
+                for q in range(len(coeff)):
+                    try:
+                        pert_r[q] = radii_of(pert_dirs[q][None])[0]
+                    except ValueError:
+                        pass
+            grad = np.empty(len(coeff))
+            for q in range(len(coeff)):
+                cq = coeff.copy()
+                cq[q] = xh[q]
+                if np.isnan(pert_r[q]).any():
+                    grad[q] = (1.e8 - f0) / dx[q]
+                    continue
+                vq = xyz.copy()
+                vq[seed_groups[q // 2]] = ray_mask.center + pert_dirs[q] * pert_r[q][:, None]
+                grad[q] = (loss_of(vq, cq) - f0) / dx[q]
+            return f0, grad
+
+        opt = minimize(loss_and_gradient, initial_coeff, jac=True, method='L-BFGS-B',
                        bounds=[(-0.65, 0.65)]*len(initial_coeff),
                        options={'maxiter': regularize_iterations, 'ftol': 1.e-9})
         optimizer_success = bool(opt.success)
@@ -435,7 +651,304 @@ def build_mesh(ray_mask, symmetry='C1', panels=16, phase=0.0,
     ids = _unit_assignments(vertices, faces, symmetry, rotations, ray_mask.center)
     return MeshResult(vertices, faces, areas, centers, normals, ids,
                       symmetry, cv_before, _cv(areas), initial_vertices,
-                      optimizer_success, optimizer_message)
+                      optimizer_success, optimizer_message,
+                      center=np.array(ray_mask.center, dtype=float),
+                      rotations=np.asarray(rotations, dtype=float))
+
+
+# ---------------------------------------------------------------------------
+# Vertex analysis: convex tips, deep concave pits and symmetry-axis vertices.
+#
+# Everything here is a property of the MESH (angles between neighbouring
+# panels), not of the shape radius, so it is independent of shape size.
+# All quantities are averaged over each symmetry orbit, and ties are broken by
+# orbit id (never by raw vertex index), so the result is exactly symmetric and
+# deterministic.
+# ---------------------------------------------------------------------------
+
+VERTEX_PLAIN, VERTEX_CONVEX, VERTEX_CONCAVE = 0, 1, 2
+_SAME = 1.0e-6      # tolerance (degrees) for treating two scores as equal
+
+
+@dataclass
+class VertexAnalysis:
+    normals: np.ndarray          # (V,3) outward, angle-weighted vertex normals
+    convexity: np.ndarray        # (V,) mean signed dihedral angle, degrees (+ = convex)
+    reference: float             # median convexity over the mesh (degrees)
+    excess: np.ndarray           # convexity - reference (what the thresholds act on)
+    orbit_ids: np.ndarray        # (V,) lowest vertex index in each symmetry orbit
+    on_axis: np.ndarray          # (V,) bool, fixed by a non-identity rotation
+    pinned: np.ndarray           # (V,) bool, pole vertices the mesher pins (C1/D1: not real axes)
+    units: np.ndarray            # (V,) symmetry unit (0-based); -1 for axis vertices
+    candidate: np.ndarray        # (V,) VERTEX_* before local-maximum suppression
+    kind: np.ndarray             # (V,) VERTEX_* after suppression
+    neighbours: list             # per-vertex sorted neighbour indices
+    suppressed_faces: np.ndarray # (F,) bool, panel shapes replaced by a concave vertex shape
+    convex_angle: float
+    concave_angle: float
+    absolute: bool = False       # thresholds act on convexity itself, not on the excess over the median
+    local_maxima: bool = False   # candidates were thinned to local extrema among their neighbours
+
+
+def _vertex_geometry(vertices, faces, face_normals):
+    """Angle-weighted vertex normals, mean signed dihedral angle, adjacency."""
+    nv = len(vertices)
+    normals = np.zeros((nv, 3))
+    for c in range(3):
+        a = vertices[faces[:, (c + 1) % 3]] - vertices[faces[:, c]]
+        b = vertices[faces[:, (c + 2) % 3]] - vertices[faces[:, c]]
+        cosang = np.einsum('ij,ij->i', a, b) / np.maximum(
+            np.linalg.norm(a, axis=1) * np.linalg.norm(b, axis=1), _EPS)
+        weight = np.arccos(np.clip(cosang, -1., 1.))
+        np.add.at(normals, faces[:, c], weight[:, None] * face_normals)
+    normals = unit(normals)
+
+    edge_faces = {}
+    for fi, f in enumerate(faces):
+        for c in range(3):
+            a, b = int(f[c]), int(f[(c + 1) % 3])
+            edge_faces.setdefault((min(a, b), max(a, b)), []).append((fi, int(f[(c + 2) % 3])))
+    sum_beta = np.zeros(nv)
+    sum_len = np.zeros(nv)
+    nbrs = [set() for _ in range(nv)]
+    for (a, b), fl in sorted(edge_faces.items()):
+        if len(fl) != 2:
+            raise ValueError('Mesh is not a closed surface; cannot analyse vertices')
+        (f1, o1), (f2, o2) = fl
+        n1, n2 = face_normals[f1], face_normals[f2]
+        angle = math.degrees(math.acos(max(-1., min(1., float(n1 @ n2)))))
+        # Other face's far vertex behind this face's plane => convex edge.
+        sign = 1. if float((vertices[o2] - vertices[a]) @ n1) < 0 else -1.
+        length = float(np.linalg.norm(vertices[a] - vertices[b]))
+        for v in (a, b):
+            sum_beta[v] += sign * angle * length
+            sum_len[v] += length
+        nbrs[a].add(b)
+        nbrs[b].add(a)
+    return (normals, sum_beta / np.maximum(sum_len, _EPS),
+            [sorted(n) for n in nbrs])
+
+
+def _vertex_orbits(dirs, rotations, tol=1e-5):
+    tree = cKDTree(dirs)
+    image = np.empty((len(rotations), len(dirs)), dtype=int)
+    for g, r in enumerate(rotations):
+        dist, idx = tree.query(dirs @ r.T)
+        if np.max(dist) > tol:
+            raise ValueError('Mesh vertices are not point-group symmetric')
+        image[g] = idx
+    return image.min(axis=0), (image == np.arange(len(dirs))).sum(axis=0), image
+
+
+def _vertex_units(dirs, symmetry, rotations, orbit_ids, on_axis, image):
+    """One unit label per vertex such that every non-axis orbit has exactly
+    one member in each unit (so selecting one unit never duplicates a vertex).
+
+    Cyclic/dihedral: azimuthal sector, same convention as the panels.  If that
+    ever fails the one-per-orbit test (vertex sitting exactly on a dihedral
+    2-fold axis), or for polyhedral groups, fall back to the index of the first
+    group operator that maps the orbit's lowest-index member onto the vertex.
+    """
+    s = symmetry.upper()
+    nv, ng = len(dirs), len(rotations)
+    units = np.full(nv, -1, dtype=int)
+    n = int(s[1:]) if s[0] in 'CD' else 0
+    if n:
+        a = (np.arctan2(dirs[:, 1], dirs[:, 0]) + 2 * math.pi) % (2 * math.pi)
+        units = np.floor((a + 1e-8) * n / (2 * math.pi)).astype(int) % n
+        if s[0] == 'D':
+            units = units + n * (dirs[:, 2] < -1e-8)
+        ok = True
+        for o in np.unique(orbit_ids[~on_axis]):
+            members = np.flatnonzero(orbit_ids == o)
+            if len(set(units[members].tolist())) != len(members) or len(members) != ng:
+                ok = False
+                break
+        if ok:
+            units[on_axis] = -1
+            return units
+    units = np.full(nv, -1, dtype=int)
+    for o in np.unique(orbit_ids[~on_axis]):
+        for g in range(ng - 1, -1, -1):          # smallest g wins (assigned last)
+            units[image[g, o]] = g
+    return units
+
+
+def analyze_vertices(result, convex_angle=-5., concave_angle=33., absolute=False, local_maxima=False):
+    """Classify mesh vertices.  Angles are in degrees, relative to the mesh median.
+
+    convexity  = edge-length-weighted mean of the signed dihedral angles of the
+                 edges meeting at the vertex (+ for ridges/tips, - for valleys/pits).
+    excess     = convexity - median(convexity).  The median removes the
+                 baseline curvature of the mesh (a coarse mesh of a smooth
+                 sphere has a non-zero dihedral everywhere), so the thresholds
+                 mean "this much sharper than a typical vertex" and hardly
+                 depend on the panel count.
+    A vertex is a convex tip if excess >= convex_angle and a deep concave pit if
+    -excess >= concave_angle.  With local_maxima=True (opt-in) a candidate is kept only if
+    no directly connected neighbour of the same type scores higher, i.e. one shape per
+    cluster of flagged vertices rather than one per flagged vertex.
+
+    The two scales are NOT comparable: a closed, mostly convex surface has a positive
+    median (tens of degrees), so a concave vertex must travel from the median down through
+    zero and below (excess = convexity - median, large and negative) while a convex tip only
+    sits a little above the median.  Concave thresholds are therefore naturally much larger
+    than convex ones.  Thresholds may be zero or negative (a negative convex_angle accepts
+    every local maximum below the median too).  With absolute=True the median is not
+    subtracted: convex if convexity >= convex_angle degrees, concave if convexity <=
+    -concave_angle degrees.
+        """
+    if not (np.isfinite(convex_angle) and np.isfinite(concave_angle)):
+        raise ValueError('convexAngle and concaveAngle must be finite (degrees)')
+    vertices, faces = result.vertices, result.faces
+    center = np.zeros(3) if result.center is None else result.center
+    rotations = symmetry_matrices(result.symmetry) if result.rotations is None else result.rotations
+    nv = len(vertices)
+    normals, convexity, nbrs = _vertex_geometry(vertices, faces, result.normals)
+    dirs = unit(vertices - center)
+    orbit_ids, stab, image = _vertex_orbits(dirs, rotations)
+    on_axis = stab > 1
+    pinned = np.arange(nv) < len(_fixed_points(result.symmetry, rotations))
+
+    # Orbit-average so symmetry-equivalent vertices score identically.
+    orbit_mean = {o: float(np.mean(convexity[orbit_ids == o])) for o in np.unique(orbit_ids)}
+    convexity = np.array([orbit_mean[o] for o in orbit_ids])
+    reference = 0.0 if absolute else float(np.median(convexity))
+    median = float(np.median(convexity))
+    excess = convexity - reference
+    # An axis vertex lies on a rotation axis: its normal must too.
+    for v in np.flatnonzero(on_axis):
+        normals[v] = dirs[v] if normals[v] @ dirs[v] > 0 else -dirs[v]
+
+    candidate = np.full(nv, VERTEX_PLAIN, dtype=int)
+    candidate[excess >= convex_angle] = VERTEX_CONVEX
+    candidate[-excess >= concave_angle] = VERTEX_CONCAVE
+    score = np.abs(excess)
+    kind = candidate.copy()
+    if local_maxima:        # opt-in: one shape per feature, not one per flagged vertex
+        for v in np.flatnonzero(candidate != VERTEX_PLAIN):
+            for u in nbrs[v]:
+                if candidate[u] != candidate[v] or orbit_ids[u] == orbit_ids[v]:
+                    continue
+                if (score[u] > score[v] + _SAME or
+                        (abs(score[u] - score[v]) <= _SAME and orbit_ids[u] < orbit_ids[v])):
+                    kind[v] = VERTEX_PLAIN
+                    break
+
+    suppressed = np.zeros(len(faces), dtype=bool)
+    for v in np.flatnonzero(kind == VERTEX_CONCAVE):
+        suppressed[np.any(faces == v, axis=1)] = True
+    units = _vertex_units(dirs, result.symmetry, rotations, orbit_ids, on_axis, image)
+    return VertexAnalysis(normals, convexity, reference, excess, orbit_ids, on_axis,
+                          pinned, units, candidate, kind, nbrs, suppressed,
+                          float(convex_angle), float(concave_angle), bool(absolute),
+                          bool(local_maxima))
+
+
+def select_vertex_shapes(analysis, mode='unit', unit_number=1, axis_shapes=True,
+                         pole_shapes=False):
+    """Vertex indices that get a shape; exactly one per symmetry orbit member
+    for mode 'unit' (axis vertices are unique already and always included)."""
+    if mode == 'selected':
+        return []
+    wanted = (analysis.kind != VERTEX_PLAIN)
+    if axis_shapes:
+        wanted = wanted | analysis.on_axis
+    else:
+        wanted = wanted & ~analysis.on_axis
+    if pole_shapes:     # pinned poles that are not on a real axis (C1, D1)
+        wanted = wanted | (analysis.pinned & ~analysis.on_axis)
+    if mode == 'unit':
+        wanted = wanted & (analysis.on_axis | (analysis.units == unit_number - 1))
+    return np.flatnonzero(wanted).tolist()
+
+
+_VERTEX_COLORS = {            # RGB, used for debug markers and shapes
+    'plain': (150, 150, 150),
+    'convex': (255, 120, 20),
+    'convex_dropped': (255, 205, 150),
+    'concave': (190, 60, 235),
+    'concave_dropped': (225, 175, 245),
+    'axis': (250, 225, 20),
+    'pole': (80, 225, 200),
+}
+
+
+def vertex_label(analysis, v):
+    if analysis.on_axis[v]:
+        return 'axis'
+    if analysis.kind[v] == VERTEX_CONVEX:
+        return 'convex'
+    if analysis.kind[v] == VERTEX_CONCAVE:
+        return 'concave'
+    if analysis.pinned[v] and analysis.candidate[v] == VERTEX_PLAIN:
+        return 'pole'
+    if analysis.candidate[v] == VERTEX_CONVEX:
+        return 'convex_dropped'
+    if analysis.candidate[v] == VERTEX_CONCAVE:
+        return 'concave_dropped'
+    return 'plain'
+
+
+def create_vertex_debug_model(session, mesh_root, result, analysis, axis_shapes=True):
+    """Octahedral markers on every mesh vertex, coloured by vertex type."""
+    from chimerax.core.models import Surface
+    edge = float(np.mean(np.linalg.norm(
+        result.vertices[result.faces[:, 0]] - result.vertices[result.faces[:, 1]], axis=1)))
+    octa = np.array([[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]], float)
+    octa_f = np.array([[0, 2, 4], [2, 1, 4], [1, 3, 4], [3, 0, 4],
+                       [2, 0, 5], [1, 2, 5], [3, 1, 5], [0, 3, 5]], dtype=np.int32)
+    all_v, all_f, all_n, all_c = [], [], [], []
+    for v in range(len(result.vertices)):
+        label = vertex_label(analysis, v)
+        size = edge * (0.05 if label == 'plain' else 0.16)
+        base = len(all_v)
+        all_v.extend(result.vertices[v] + size * octa)
+        all_n.extend(octa)
+        all_f.extend(octa_f + base)
+        all_c.extend([_VERTEX_COLORS[label] + (255,)] * 6)
+    m = Surface('Vertex types (debug)', session)
+    m.SESSION_SAVE_DRAWING = True
+    m.set_geometry(np.asarray(all_v, np.float32), np.asarray(all_n, np.float32),
+                   np.asarray(all_f, np.int32))
+    m.vertex_colors = np.asarray(all_c, np.uint8)
+    m.auto_focus_not_shape = True
+    m.auto_focus_vertex_analysis = analysis
+    session.models.add([m], parent=mesh_root)
+    return m
+
+
+def _kept_text(a, which, word):
+    found = int(np.sum(a.candidate == which))
+    if not a.local_maxima:
+        return '%d vertices flagged' % found
+    return '%d candidates, %d kept as local %s (localMaxima true)' % (
+        found, int(np.sum(a.kind == which)), word)
+
+
+def describe_vertex_analysis(result, analysis, n_vertex_shapes, n_removed):
+    a = analysis
+    count = lambda arr, val: int(np.sum(arr == val))
+    median = float(np.median(a.convexity))
+    convex_abs = a.reference + a.convex_angle          # convexity level that triggers
+    concave_abs = a.reference - a.concave_angle
+    mode = ('absolute' if a.absolute else 'relative to the median %.1f deg' % median)
+    lines = ['Vertex analysis (%d vertices; angles %s): mean dihedral angle per vertex %.1f..%.1f deg '
+             '(median %.1f); %d vertices are concave on average (< 0).' %
+             (len(a.convexity), mode, a.convexity.min(), a.convexity.max(), median,
+              int(np.sum(a.convexity < 0))),
+             '  convex : dihedral >= %.1f deg (convexAngle %.1f): %s' %
+             (convex_abs, a.convex_angle, _kept_text(a, VERTEX_CONVEX, 'maxima')),
+             '  concave: dihedral <= %.1f deg (concaveAngle %.1f): %s' %
+             (concave_abs, a.concave_angle, _kept_text(a, VERTEX_CONCAVE, 'minima')),
+             '  on symmetry axis: %d; vertex shapes placed: %d; panel shapes replaced: %d' %
+             (int(a.on_axis.sum()), n_vertex_shapes, n_removed)]
+    if not a.absolute and concave_abs > 0:
+        lines.append('  note: concaveAngle %.1f is below the median, so "concave" vertices are still '
+                     'convex on average (dihedral > 0); use absoluteAngles true to set thresholds '
+                     'on the dihedral angle itself.' % a.concave_angle)
+    return '\n'.join(lines)
+
 
 def _area_color(value, mean):
     """Blue below mean, green near mean, red above; RGBA uint8."""
@@ -474,6 +987,7 @@ def _show_normals(session, parent, result):
     s.SESSION_SAVE_DRAWING = True
     s.set_geometry(v, arrow_dirs, f)
     s.color = (250, 190, 20, 255)
+    s.auto_focus_not_shape = True
     session.models.add([s], parent=parent)
 
 
@@ -495,6 +1009,7 @@ def create_chimerax_models(session, mask_volume, result, color_by_area=True,
             session.models.add([g], parent=root)
             groups[int(group_id)] = g
         counters = {gid:0 for gid in groups}
+        pending = {gid: [] for gid in groups}      # added once per group (much faster)
         for index, f in enumerate(result.faces):
             gid = int(result.unit_ids[index])
             counters[gid] += 1
@@ -508,10 +1023,13 @@ def create_chimerax_models(session, mask_volume, result, color_by_area=True,
             model.color = (_area_color(result.areas[index], mean_area)
                            if color_by_area else (75, 200, 240, 255))
             model.auto_focus_panel_index = index
+            model.auto_focus_not_shape = True
             model.auto_focus_panel_center = result.centers[index].copy()
             model.auto_focus_panel_normal = result.normals[index].copy()
             model.auto_focus_panel_area = float(result.areas[index])
-            session.models.add([model], parent=groups[gid])
+            pending[gid].append(model)
+        for gid, models in pending.items():
+            session.models.add(models, parent=groups[gid])
     else:
         model = Surface('Full mesh (%d triangles)' % len(result.faces), session)
         model.SESSION_SAVE_DRAWING = True
@@ -520,6 +1038,7 @@ def create_chimerax_models(session, mask_volume, result, color_by_area=True,
         indices = np.arange(len(tri), dtype=np.int32).reshape(-1,3)
         model.set_geometry(tri, face_n, indices)
         model.display_style = model.Mesh
+        model.auto_focus_not_shape = True
         if color_by_area:
             model.vertex_colors = np.asarray([
                 _area_color(a, mean_area) for a in np.repeat(result.areas,3)],
@@ -532,22 +1051,35 @@ def create_chimerax_models(session, mask_volume, result, color_by_area=True,
     return root
 
 
-def auto_focus_mesh_mask(session, mask, symmetry='C1', panels=16, level=0.5,
+def auto_focus_mesh_mask(session, mask, symmetry='C1', panels=None, level=0.5,
                          phase=0.0, regularize_iterations=30,
                          shape_weight=0.12, symmetrize='mean',
                          sample_step=None, color_by_area=True,
-                         panel_models=True, show_normals=False, replace=True):
-    """Registered ChimeraX command. The first argument is a single volume."""
+                         panel_models=True, show_normals=False, replace=True,
+                         separation=None):
+    """Registered ChimeraX command. The first argument is a single volume.
+
+    Mesh coarseness is either 'panels' (target per symmetry unit) or, more
+    portably, 'separation': the wanted centre-to-centre spacing in Angstroms
+    of neighbouring panels (and therefore of the shapes placed on them).
+    """
     from chimerax.core.errors import UserError
     if len(mask) != 1:
         raise UserError('Supply exactly one mask map, e.g. mask #2')
+    if panels is not None:
+        separation = None       # an explicit panel count overrides the (default) separation
     m = mask[0]
     session.logger.status('Auto focus: sampling mask and meshing...', log=True)
+    area = None
     try:
         sampler = RayMask.from_volume(m, level=level, sample_step=sample_step)
-        result = build_mesh(sampler, symmetry=symmetry, panels=panels, phase=phase,
-                            regularize_iterations=regularize_iterations,
-                            shape_weight=shape_weight, symmetrize=symmetrize)
+        options = dict(phase=phase, regularize_iterations=regularize_iterations,
+                       shape_weight=shape_weight, symmetrize=symmetrize)
+        if separation is not None:
+            result, area, _ = build_mesh_for_separation(sampler, symmetry, separation, **options)
+        else:
+            result = build_mesh(sampler, symmetry=symmetry,
+                                panels=16 if panels is None else panels, **options)
     except (ValueError, np.linalg.LinAlgError) as err:
         raise UserError('auto focus mesh: %s' % err)
     # Delete prior mesh from *same* mask only after new geometry succeeded.
@@ -568,6 +1100,23 @@ def auto_focus_mesh_mask(session, mask, symmetry='C1', panels=16, level=0.5,
                 result.optimizer_message)
     session.logger.info(message)
     session.logger.status(message)
+    spacing = mesh_spacing(result)
+    if area is None:
+        area = float(np.sum(result.areas))
+    session.logger.info('Mesh surface area %.0f A^2; neighbouring panel centres %.1f A apart '
+                        '(median) -> shapes will be ~%.1f A apart. Pixel size %.2f A.' %
+                        (area, spacing, spacing, float(np.min(np.linalg.norm(sampler.basis, axis=0)))))
+    if separation is not None and abs(spacing / separation - 1) > 0.2:
+        counts = achievable_panel_counts(symmetry, symmetry_matrices(symmetry.upper()))
+        near = [c for c in counts if c >= 4][:40]
+        steps = ', '.join('%d panels = %.0f A' % (c, math.sqrt(area / (AREA_PER_SPACING2 * c)))
+                          for c in sorted(near, key=lambda c: abs(
+                              math.sqrt(area / (AREA_PER_SPACING2 * c)) - separation))[:4])
+        session.logger.warning('Requested separation %.1f A but achieved %.1f A: %s symmetry can only '
+                               'make discrete mesh sizes. Nearest options: %s.' %
+                               (separation, spacing, symmetry.upper(), steps))
+    if separation is not None and separation < 4 * float(np.min(np.linalg.norm(sampler.basis, axis=0))):
+        session.logger.warning('separation is under 4 pixels; the mesh would follow voxel noise.')
     if result.area_cv_after > 0.20:
         session.logger.warning('Panels vary in area by >20% CV; consider a '
                                'different phase, panel count or more regularization.')
@@ -618,9 +1167,12 @@ def _focus_sphere_geometry(triangles):
     return vertices, triangles
 
 
-def auto_focus_shapes(session, mesh, mode='unit', unit=1, radius=50.,
-                      axial_radius=None, overlap=15., transparency=70.,
-                      triangles=512, replace=True):
+def auto_focus_shapes(session, mesh, mode='unit', unit=1, radius=40.,
+                      axial_radius=55, overlap=15., transparency=70.,
+                      triangles=512, replace=True, vertex_shapes=True,
+                      convex_angle=-5., concave_angle=33., axis_shapes=True,
+                      concave_removes_panels=True, show_vertices=True,
+                      pole_shapes=False, absolute_angles=False, local_maxima=False):
     """Create movable ChimeraX Surface shapes from the mesh; no voxel processing."""
     from chimerax.core.errors import UserError
     from chimerax.core.models import Model, Surface
@@ -647,13 +1199,30 @@ def auto_focus_shapes(session, mesh, mode='unit', unit=1, radius=50.,
                             and m.id[:len(mesh.id)] == mesh.id})
     else:
         raise UserError('mode must be unit, all or selected')
-    if not panel_ids:
+    analysis = None
+    vertex_ids, n_removed = [], 0
+    if vertex_shapes or show_vertices:
+        try:
+            analysis = analyze_vertices(result, convex_angle, concave_angle, absolute_angles,
+                                        local_maxima)
+        except ValueError as err:
+            raise UserError('auto focus shapes: %s' % err)
+    if vertex_shapes:
+        vertex_ids = select_vertex_shapes(analysis, mode, unit, axis_shapes, pole_shapes)
+        if concave_removes_panels and mode != 'selected':
+            keep = [i for i in panel_ids if not analysis.suppressed_faces[i]]
+            n_removed = len(panel_ids) - len(keep)
+            panel_ids = keep
+    if not panel_ids and not vertex_ids:
         raise UserError('No matching mesh panels (check unit or selection)')
+    # Close shapes made earlier for the same mask (also those of a replaced mesh).
+    source = getattr(mesh, 'auto_focus_mask_source', None)
     old = [m for m in session.models.list()
-           if getattr(m, 'auto_focus_shapes_mesh', None) is mesh]
-    root = Model('Focus shapes (%d panels)' % len(panel_ids), session)
+           if getattr(m, 'auto_focus_shapes_mesh', None) is mesh
+           or (source is not None and getattr(m, 'auto_focus_shapes_source', None) is source)]
+    root = Model('Focus shapes (%d panels, %d vertices)' % (len(panel_ids), len(vertex_ids)), session)
     root.auto_focus_shapes_mesh = mesh
-    root.auto_focus_shapes_source = getattr(mesh, 'auto_focus_mask_source', None)
+    root.auto_focus_shapes_source = source
     session.models.add([root])
     try:
         vertices, faces = _focus_sphere_geometry(int(triangles))
@@ -661,45 +1230,87 @@ def auto_focus_shapes(session, mesh, mode='unit', unit=1, radius=50.,
         local_vertices = (vertices*radii).astype(np.float32)
         local_normals = _normalize_vectors(vertices/radii).astype(np.float32)
         alpha = int(round(255*(1-transparency/100)))
-        for i in panel_ids:
-            normal = _normalize_vectors(result.normals[i])
-            center = result.centers[i] + (axial-overlap)*normal
-            shape = Surface(('Sphere' if abs(radius-axial)<1e-8 else 'Ellipsoid')
-                            + ' panel %03d' % (i+1), session)
+        shape_name = 'Sphere' if abs(radius-axial) < 1e-8 else 'Ellipsoid'
+
+        new_shapes = []     # added to the session in one call, not one by one
+
+        def add_shape(name, anchor, normal, color, **attrs):
+            normal = _normalize_vectors(normal)
+            shape = Surface(name, session)
             shape.SESSION_SAVE_DRAWING = True
             shape.set_geometry(local_vertices.copy(), local_normals.copy(), faces.copy())
-            shape.color = (70, 195, 240, alpha)
+            shape.color = color + (alpha,)
             shape.auto_focus_shape_radii = tuple(float(v) for v in radii)
-            shape.auto_focus_source_panel = int(i)
-            session.models.add([shape], parent=root)
-            frame = np.column_stack((_focus_shape_frame(normal), center))
-            shape.scene_position = Place(matrix=frame)
+            for key, value in attrs.items():
+                setattr(shape, key, value)
+            center = anchor + (axial-overlap)*normal
+            shape.scene_position = Place(matrix=np.column_stack((_focus_shape_frame(normal), center)))
+            new_shapes.append(shape)
+
+        for i in panel_ids:
+            add_shape('%s panel %03d' % (shape_name, i+1), result.centers[i],
+                      result.normals[i], (70, 195, 240), auto_focus_source_panel=int(i))
+        for v in vertex_ids:
+            label = vertex_label(analysis, v)
+            add_shape('%s %s vertex %03d' % (shape_name, label, v+1),
+                      result.vertices[v], analysis.normals[v], _VERTEX_COLORS[label],
+                      auto_focus_source_vertex=int(v), auto_focus_vertex_kind=label)
+        session.models.add(new_shapes, parent=root)
+        if show_vertices:
+            for m in list(session.models.list()):
+                if getattr(m, 'auto_focus_vertex_analysis', None) is not None and m.parent is mesh:
+                    session.models.close([m])
+            create_vertex_debug_model(session, mesh, result, analysis, axis_shapes)
     except Exception:
         session.models.close([root])
         raise
     if replace and old:
         session.models.close(old)
-    session.logger.info('Auto focus shapes #%s: %d editable shapes; radius %.1f A, '
-                        'axialRadius %.1f A, overlap %.1f A; review before mask creation.' %
-                        (root.id_string, len(panel_ids), radius, axial, overlap))
+    spacing = mesh_spacing(result)
+    footprint = radius * math.sqrt(max(0.0, 1.0 - ((axial - overlap) / axial) ** 2))
+    factor = footprint * math.sqrt(3.0) / spacing
+    session.logger.info('Shape footprint on the surface plane: radius %.1f A; panel-shape spacing %.1f A; '
+                        'coverage factor %.2f (>= 1 covers a flat surface; try separation <= %.0f A '
+                        'or a larger radius/overlap if below 1).' %
+                        (footprint, spacing, factor, footprint * math.sqrt(3.0)))
+    if analysis is not None:
+        session.logger.info(describe_vertex_analysis(result, analysis, len(vertex_ids), n_removed))
+        if show_vertices:
+            session.logger.info('Vertex marker colours: orange=convex tip, purple=concave pit, '
+                                'yellow=on symmetry axis, teal=pinned pole (C1/D1, no shape unless poleShapes true), pale orange/purple=flagged but dropped '
+                                '(not a local extremum), grey=ordinary vertex.')
+    session.logger.info('Auto focus shapes #%s: %d editable shapes (%d panel, %d vertex); '
+                        'radius %.1f A, axialRadius %.1f A, overlap %.1f A; review before '
+                        'mask creation.' % (root.id_string, len(panel_ids) + len(vertex_ids),
+                                            len(panel_ids), len(vertex_ids), radius, axial, overlap))
     return root
 
 
-def auto_focus_masks(session, mask, symmetry='C1', panels=16, level=.5,
+def auto_focus_masks(session, mask, symmetry='C1', panels=None, level=.5,
                      phase=0., regularize_iterations=30, shape_weight=.12,
                      symmetrize='mean', sample_step=None, color_by_area=True,
-                     show_normals=False, mode='unit', unit=1, radius=50.,
-                     axial_radius=None, overlap=15., transparency=70.,
-                     triangles=512, replace=True):
+                     show_normals=False, mode='unit', unit=1, radius=40.,
+                     axial_radius=55, overlap=15., transparency=70.,
+                     triangles=512, replace=True, vertex_shapes=True,
+                     convex_angle=-5., concave_angle=33., axis_shapes=True,
+                     concave_removes_panels=True, show_vertices=True,
+                     pole_shapes=False, separation=28, absolute_angles=False,
+                     local_maxima=False):
     """One-step symmetric mesh + editable sphere/ellipsoid placement."""
     mesh = auto_focus_mesh_mask(session, mask, symmetry=symmetry, panels=panels,
              level=level, phase=phase, regularize_iterations=regularize_iterations,
              shape_weight=shape_weight, symmetrize=symmetrize,
              sample_step=sample_step, color_by_area=color_by_area,
-             panel_models=True, show_normals=show_normals, replace=replace)
+             panel_models=True, show_normals=show_normals, replace=replace,
+             separation=separation)
     shapes = auto_focus_shapes(session, mesh, mode=mode, unit=unit, radius=radius,
              axial_radius=axial_radius, overlap=overlap,
-             transparency=transparency, triangles=triangles, replace=replace)
+             transparency=transparency, triangles=triangles, replace=replace,
+             vertex_shapes=vertex_shapes, convex_angle=convex_angle,
+             concave_angle=concave_angle, axis_shapes=axis_shapes,
+             concave_removes_panels=concave_removes_panels,
+             show_vertices=show_vertices, pole_shapes=pole_shapes,
+             absolute_angles=absolute_angles, local_maxima=local_maxima)
     session.logger.info('Auto focus ready for review: mesh #%s; shapes #%s. '
                         'No volumetric masks created.' %
                         (mesh.id_string, shapes.id_string))
@@ -739,7 +1350,12 @@ def register_command(logger):
                  ('mode', StringArg), ('unit', IntArg), ('radius', FloatArg),
                  ('axial_radius', FloatArg), ('overlap', FloatArg),
                  ('transparency', FloatArg), ('triangles', IntArg),
-                 ('replace', BoolArg)],
+                 ('replace', BoolArg), ('vertex_shapes', BoolArg),
+                 ('convex_angle', FloatArg), ('concave_angle', FloatArg),
+                 ('axis_shapes', BoolArg), ('concave_removes_panels', BoolArg),
+                 ('show_vertices', BoolArg), ('pole_shapes', BoolArg),
+                 ('separation', FloatArg), ('absolute_angles', BoolArg),
+                 ('local_maxima', BoolArg)],
         synopsis='Create symmetric regularized mesh and reviewable focus shapes')
     register('auto focus masks', combined_desc, auto_focus_masks, logger=logger)
 
