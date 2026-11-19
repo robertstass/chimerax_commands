@@ -147,7 +147,7 @@ focus mask create #1 shapes #15.1-3,6-7 width 12 saveMasks true
 focus mask create #1 shapes #15 width 12 saveMasks true
 ```
 
-Here `#1` is the input mask, `#15` is the shape collection and `#15.1-3,6-7` requests five individual shapes. Five selected shapes produce ten files. The output names include the shape model ID, for example `my_mask_shape_15_1_shape_only.mrc` and `my_mask_shape_15_1_plus_shape.mrc`. The `fileRoot`, `sphereAppend` and `fullAppend` keywords customize the filenames.
+Here `#1` is the input mask, `#15` is the shape collection and `#15.1-3,6-7` requests five individual shapes. Five selected shapes produce ten files. The output names include the shape model ID, for example `my_mask_shape_15_01_shape_only.mrc` and `my_mask_shape_15_01_plus_shape.mrc`. Sub-model numbers are zero-filled to the digits of the largest sibling number under the same parent (so `15.1` to `15.12` give `15_01` to `15_12` and sort in order even after wildcard expansion); the top-level model number is never padded. The `fileRoot`, `sphereAppend` and `fullAppend` keywords customize the filenames.
 
 By default, `saveMasks` is false so generated volumes remain in ChimeraX for inspection. With `saveMasks true`, **`keepOneModel` defaults to true**: all requested files are saved, temporary volumes are closed, and **only the last shape's combined mask volume** stays open for inspection. `keepOneModel false` closes all generated volumes after saving; `keepModels true` retains all of them. This changes model retention only, never the number of files written. With `keepOneModel true` and `saveMasks false` nothing but the last shape's result survives, so earlier shapes are only rasterized and checked (no volumes are built for them); use `saveMasks true` or `keepModels true` to exercise the full path for every shape.
 
@@ -179,6 +179,31 @@ Usage:
 ```commandline
 align symmetry axis #1/A-C:383@ca c3
 ```
+## select by name
+Select models by name, used like the `select` command: `add`, `subtract` and `intersect` work as they do there. A plain argument is a shell-style wildcard (`*`, `?`, `[abc]`) that must match the **whole** model name; `regex` takes an explicit regular expression that may match anywhere in the name (Python `re.search`).  
+```commandline
+select by name "J263_*.mrc"
+select by name add "J263_*.mrc"
+select by name subtract regex "J263_.*\\.mrc"
+select by name intersect "*.mrc"
+select by name "j263_*" caseSensitive false
+```
+Without `add`/`subtract`/`intersect` the current selection is replaced. If nothing matches, a plain call clears the selection (as does `intersect`), `add` and `subtract` change nothing, and a warning is logged. The Log lists the models that matched. Only model names are matched (not atom names), and submodels are included. To use a pattern that is literally `add`, quote it.  
+
+## color map
+Hand out colours from a stored sequence. First define the sequence, either from a matplotlib colormap (matplotlib ships with ChimeraX) split into `n` colours, or as an explicit list of hex codes (colour names and commas also work):
+```commandline
+color map init viridis 8
+color map init #ff0000 #00ff00 #0000ff
+```
+Then colour things with the next colour in the sequence, or with the Nth (1-based):
+```commandline
+color map #1
+color map #1 1
+color map sel 2
+```
+`sel` or any atom spec can be used; this is only a wrapper that looks up the hex code and runs `color <spec> <hex>`. After an explicit index the sequence continues from the following colour, it wraps round after the last colour, and an index beyond the end is an error. The sequence only advances if the `color` command succeeds. Append `_r` to a colormap name to reverse it (`color map init plasma_r 6`). ChimeraX palette names (`palette list`, e.g. `paired-10`, `blues 6`, `bluered 5`) also work; matplotlib names are checked first (they are case sensitive, e.g. `Paired`), then ChimeraX palettes. Qualitative matplotlib maps (`tab10`, `Set1`) give their first `n` colours, repeating from the start if `n` is larger than the map. The sequence lives on the session, so reloading the script keeps it.  
+
 ## selectiontocsv
 A script to output the current residue selection to a csv file. This includes coordinates in an output image.   
 Usage:  
@@ -253,6 +278,12 @@ An additional command can be used to keep model(s) always visible while cycling 
 ```commandline
 cycle models fix #1
 ```
+By default every top-level model is cycled. To cycle over a subset instead, give a list (no argument resets to all models):
+```commandline
+cycle models list #3-8
+cycle models list
+```
+Both commands accept any atom spec or `sel`; the top-level model each atom or model belongs to is used. Fixed models are a subset of the cycle list: a fixed model is only kept visible if it is also in the list. Each time next/previous model runs, visible models outside the list are hidden with `hide #!N models` (the `!` keeps the colour key in the model panel).
 The button panel can be moved into the top bar of ChimeraX. Right click the panel and select "Save tool position" to save the location for future sessions. If you don't want the button panel, comment out the call to create_button_panel() at the end of the chimerax_cycle_models.py script. 
 
 ## reload scripts 
@@ -265,6 +296,8 @@ Plain-Python checks (no ChimeraX needed), run from anywhere:
 ```
 python tests/test_mask_tools.py      # low-pass, automask, RELION cross-checks, low-pass command line
 python tests/test_vertex_shapes.py   # vertex shapes, separation, angle scales, focus mask union
+python tests/test_select_and_color_map.py   # select by name matching, color map sequence
+python tests/test_cycle_models.py   # cycle list / fixed model planning
 ```
 `tests/test_auto_focus_examples.py` runs inside ChimeraX on large maps kept outside the repository (see above).
 

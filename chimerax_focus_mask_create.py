@@ -187,7 +187,21 @@ def _save_volume(session, volume, path):
     run(session, 'save %s format mrc models #%s' % (qpath, volume.id_string))
 
 
-def _paths(source, model, file_root, sphere_append, full_append):
+def _shape_suffix(all_ids, model_id):
+    """'_shape_16_03'-style suffix from a model id tuple.  Every sub-model number is
+    zero-filled to the digits of the largest sibling number under the same parent, so
+    names sort in model order even after wildcard expansion; the top-level number is
+    left as it is."""
+    parts = [str(model_id[0])]
+    for k in range(1, len(model_id)):
+        siblings = [i[k] for i in all_ids
+                    if len(i) > k and i[:k] == tuple(model_id[:k])]
+        width = len(str(max(siblings + [model_id[k]])))
+        parts.append(str(model_id[k]).zfill(width))
+    return '_shape_' + '_'.join(parts)
+
+
+def _paths(source, model, file_root, sphere_append, full_append, all_ids=()):
     if file_root is None:
         original = getattr(source, 'path', None)
         if not original:
@@ -196,7 +210,7 @@ def _paths(source, model, file_root, sphere_append, full_append):
     else:
         root, ext = os.path.splitext(file_root)
         stem = root if ext.lower() in ('.mrc', '.map') else file_root
-    model_suffix = '_shape_' + '_'.join(map(str, model.id))
+    model_suffix = _shape_suffix(all_ids, model.id)
     return Path(stem + model_suffix + sphere_append + '.mrc'), \
            Path(stem + model_suffix + full_append + '.mrc')
 
@@ -244,6 +258,7 @@ def focus_mask_create(session, mask, shapes, level=0.95, extend=0.0, width=12.,
         if note:
             session.logger.warning(note + ' Or use keepSoft true to keep the original values untouched.')
     voxel_lengths = np.linalg.norm(basis, axis=0)[::-1]
+    all_ids = [tuple(m.id) for m in session.models.list() if getattr(m, 'id', None) is not None]
     outputs = []
     last_kept = None
     written = set()
@@ -260,7 +275,7 @@ def focus_mask_create(session, mask, shapes, level=0.95, extend=0.0, width=12.,
         p_shape = p_combined = None
         if save_masks:
             p_shape, p_combined = _paths(source, model, file_root,
-                                          sphere_append, full_append)
+                                          sphere_append, full_append, all_ids)
             if str(p_shape) in written or str(p_combined) in written:
                 raise UserError('Output paths collide for #%s' % model.id_string)
             written.update((str(p_shape), str(p_combined)))

@@ -128,6 +128,22 @@ def check_local_maxima():
     print('local maxima opt-in ok (%d -> %d flagged)' % ((allv.kind != 0).sum(), (thin.kind != 0).sum()))
 
 
+def check_shape_file_names():
+    """Sub-model numbers in saved file names are zero-filled so they sort in model order."""
+    import chimerax_focus_mask_create as F
+    ids = [(15,)] + [(15, i) for i in range(1, 13)] + [(16,), (16, 1), (16, 2)] + [(17,), (17, 1, 3), (17, 1, 120), (17, 2, 4)]
+    assert F._shape_suffix(ids, (15, 1)) == '_shape_15_01'
+    assert F._shape_suffix(ids, (15, 12)) == '_shape_15_12'
+    assert F._shape_suffix(ids, (16, 2)) == '_shape_16_2'                  # only 2 siblings: no padding
+    assert F._shape_suffix(ids, (17, 1, 3)) == '_shape_17_1_003'          # per-level widths
+    assert F._shape_suffix(ids, (17, 2, 4)) == '_shape_17_2_4'
+    assert F._shape_suffix(ids, (3,)) == '_shape_3'                       # top level never padded
+    names = [F._shape_suffix(ids, (15, i)) for i in range(1, 13)]
+    assert names == sorted(names), 'names must sort in model order'
+    assert F._shape_suffix((), (15, 7)) == '_shape_15_7'                  # no session info: unpadded
+    print('shape file names ok')
+
+
 def check_separation():
     vol, vox = make_mask(3)
     rm = A.RayMask(vol, np.zeros(3), np.eye(3) * vox)
@@ -143,5 +159,6 @@ if __name__ == '__main__':
     check_angle_scales()
     check_local_maxima()
     check_focus_combination()
+    check_shape_file_names()
     for sym, n in (('C1', 1), ('C3', 3), ('C6', 6)):
         check(sym, n)

@@ -18,3 +18,5 @@ open ./chimerax_auto_focus_masks.py
 open ./chimerax_focus_mask_create.py
 open ./chimerax_low_pass.py
 open ./chimerax_automask.py
+open ./chimerax_select_by_name.py
+open ./chimerax_color_map.py
