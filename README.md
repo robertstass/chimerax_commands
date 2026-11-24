@@ -232,18 +232,6 @@ for each #1-5 "shape ellipsoid radius 40,40,55 center 0,0,5 coordinateSystem #$ 
 focus mask create #1-5 shapes #6 width 12 saveMasks true
 ```
 
-## map eraser mask create (deprecated)
-`chimerax_map_eraser_mask_create.py` and its `map eraser mask create` command are **deprecated** in favour of `chimerax_focus_mask_create.py`. Use `focus mask create` for Map Eraser spheres as well as other reviewed shapes. The old command may still be retained for legacy workflows.
-
-## Auto-focus example test runner (development)
-`tests/test_auto_focus_examples.py` is a standalone Python script intended to run *inside ChimeraX*, not with normal Python. It includes an editable `CASES` list at the top for the SARS-CoV-2 Spike, measles F, and EBV gB examples. The large maps/masks live outside this repository. Edit `DATA_ROOT` and the case filenames, then launch from a terminal:
-
-```text
-ChimeraX --script /path/to/tests/test_auto_focus_examples.py
-```
-
-It opens each density map and corresponding mask, runs `auto focus masks` with defaults except for the case's symmetry, and runs `focus mask create` with its numerical defaults (`keepOneModel true` is added to limit memory use). A CSV summary reports per-case triangle count and panel-area CV. By default (`VOLUMES_LAST_CASE_ONLY = True`) the slow `focus mask create` step runs only for the last case; earlier cases still run `auto focus masks`. Set it to `False` to create volumes for every case. By default `SAVE_MASKS = False`; set it to `True` at the top of the runner to write each shape's pair of MRC files to the external output directory. Previous cases are closed to keep memory use down; the last case can be left open for visual review.
-
 ## align symmetry axis
 Align the symmetry axis of a model to the Z axis. Cyclic symmetry only. To do this, you must supply specific atoms that define a plane perpendicular to the symmetry axis. For example, for C3 symmetry, supply 3 atoms with an atomspec such as #1/A-C:383@ca . For C4+ symmetries, these atoms must be co-planar. The script will only be as accurate as the atoms you supply, so choose wisely.  
 Usage:  
@@ -362,6 +350,19 @@ Reload all the scripts above. This is useful if you edit the scripts themselves 
 ```
 reload scripts
 ```
+
+## map eraser mask create (deprecated)
+`chimerax_map_eraser_mask_create.py` and its `map eraser mask create` command are **deprecated** in favour of `chimerax_focus_mask_create.py`. Use `focus mask create` for Map Eraser spheres as well as other reviewed shapes. The old command may still be retained for legacy workflows.
+
+## Auto-focus example test runner (development)
+`tests/test_auto_focus_examples.py` is a standalone Python script intended to run *inside ChimeraX*, not with normal Python. It includes an editable `CASES` list at the top for the SARS-CoV-2 Spike, measles F, and EBV gB examples. The large maps/masks live outside this repository. Edit `DATA_ROOT` and the case filenames, then launch from a terminal:
+
+```text
+ChimeraX --script /path/to/tests/test_auto_focus_examples.py
+```
+
+It opens each density map and corresponding mask, runs `auto focus masks` with defaults except for the case's symmetry, and runs `focus mask create` with its numerical defaults (`keepOneModel true` is added to limit memory use). A CSV summary reports per-case triangle count and panel-area CV. By default (`VOLUMES_LAST_CASE_ONLY = True`) the slow `focus mask create` step runs only for the last case; earlier cases still run `auto focus masks`. Set it to `False` to create volumes for every case. By default `SAVE_MASKS = False`; set it to `True` at the top of the runner to write each shape's pair of MRC files to the external output directory. Previous cases are closed to keep memory use down; the last case can be left open for visual review.
+
 ## Tests
 Plain-Python checks (no ChimeraX needed). Run them all with one command from the repository folder:
 ```
