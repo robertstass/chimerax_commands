@@ -5,6 +5,10 @@ Works with auto-focus ellipsoids, Map Eraser spheres and closed ChimeraX
     chimerax_custom_utils.mask_utils.soften_binary
 
     focus mask create #1 shapes #15.1-3,6-7 width 12 saveMasks true
+    focus mask create #5 shapes #15 width 12          # #5.1,#5.2,#5.3 paired with #15.1,#15.2,#15.3
+
+One mask is used for every shape.  Several masks (e.g. #5, #5.1-3) must number exactly the
+same as the shapes and are paired with them in model-ID order: first mask with first shape, etc.
 
 If saving, by default only the LAST shape's combined volume remains open
 (keepOneModel true). All requested output files are still written.
@@ -205,7 +209,7 @@ def _paths(source, model, file_root, sphere_append, full_append, all_ids=()):
     if file_root is None:
         original = getattr(source, 'path', None)
         if not original:
-            raise ValueError('Input mask has no source path: set fileRoot when saving')
+            raise ValueError('Input mask #%s has no source path: set fileRoot when saving' % source.id_string)
         stem = os.path.splitext(original)[0]
     else:
         root, ext = os.path.splitext(file_root)
@@ -215,11 +219,57 @@ def _paths(source, model, file_root, sphere_append, full_append, all_ids=()):
            Path(stem + model_suffix + full_append + '.mrc')
 
 
+def plan_mask_pairing(n_masks, n_shapes):
+    """Index of the mask used for each shape: one mask serves every shape, otherwise the
+    masks and shapes must pair up one to one (in order).  Raises ValueError otherwise."""
+    if n_masks == 1:
+        return [0] * n_shapes
+    if n_masks == n_shapes:
+        return list(range(n_shapes))
+    raise ValueError('Supply either 1 mask or as many masks as shapes: got %d masks and %d '
+                     'shapes' % (n_masks, n_shapes))
+
+
+def _id_list(models, limit=8):
+    names = ['#' + m.id_string for m in models[:limit]]
+    return ' '.join(names) + (' ...' if len(models) > limit else '')
+
+
+class _MaskContext:
+    """Everything derived from one input mask that is reused across shapes."""
+
+    def __init__(self, session, source, level, keep_soft, label=''):
+        self.session, self.source, self.level = session, source, level
+        self.keep_soft, self.label = keep_soft, label
+        self.origin, self.basis = _grid_scene_transform(source)
+        self.raw = source.data.matrix()
+        self.voxel_lengths = np.linalg.norm(self.basis, axis=0)[::-1]
+        self._original = None
+        self.soft_original = None
+
+    @property
+    def original(self):
+        """Mask binarized at 'level' (None with keepSoft); made on first use."""
+        if self.keep_soft:
+            return None
+        if self._original is None:
+            self._original = np.asarray(self.raw >= self.level)
+            note = soft_input_note(self.raw, self.level)
+            if note:
+                self.session.logger.warning(self.label + note +
+                                            ' Or use keepSoft true to keep the original values untouched.')
+        return self._original
+
+
 def focus_mask_create(session, mask, shapes, level=0.95, extend=0.0, width=12.,
                       save_masks=False, file_root=None, sphere_append='_shape_only',
                       full_append='_plus_shape', keep_one_model=None,
                       keep_models=False, keep_soft=False):
     """Two independent outputs per selected shape, optionally written to MRC.
+
+    Masks: one mask is used for every shape.  Several masks must be as many as the shapes
+    and are paired with them in model-ID order (both sorted by ID), each shape being combined
+    with its own mask on that mask's grid.  Any other count is an error.
 
     Retention policy:
       saveMasks true (default): retain LAST combined volume only
@@ -237,27 +287,21 @@ def focus_mask_create(session, mask, shapes, level=0.95, extend=0.0, width=12.,
         to the shapes.
     """
     from chimerax.core.errors import UserError
-    if len(mask) != 1:
-        raise UserError('Supply one mask map')
     if not (np.isfinite(level) and np.isfinite(width) and np.isfinite(extend)
             and 0 <= level <= 1 and width >= 0):
         raise UserError('level must be 0..1, width >= 0, extend finite')
-    source = mask[0]
     if keep_one_model is None:
         keep_one_model = bool(save_masks)
     if keep_models:
         keep_one_model = False
     models = _resolve_shapes(session, shapes)
-    origin, basis = _grid_scene_transform(source)
-    raw = source.data.matrix()
-    if keep_soft:
-        original = None
-    else:
-        original = np.asarray(raw >= level)
-        note = soft_input_note(raw, level)
-        if note:
-            session.logger.warning(note + ' Or use keepSoft true to keep the original values untouched.')
-    voxel_lengths = np.linalg.norm(basis, axis=0)[::-1]
+    masks = list({m.id: m for m in mask}.values())
+    masks.sort(key=lambda m: tuple(m.id))
+    try:
+        pairing = plan_mask_pairing(len(masks), len(models))
+    except ValueError as e:
+        raise UserError('%s.  Masks: %s.  Shapes: %s.' % (e, _id_list(masks), _id_list(models)))
+    multiple = len(masks) > 1
     all_ids = [tuple(m.id) for m in session.models.list() if getattr(m, 'id', None) is not None]
     outputs = []
     last_kept = None
@@ -267,11 +311,20 @@ def focus_mask_create(session, mask, shapes, level=0.95, extend=0.0, width=12.,
     only_last = keep_one_model and not save_masks and not keep_models
     # For extend >= 0, soften(shape | original) == max(soften(shape), soften(original))
     # exactly (the raised cosine is monotonic in distance, and extension commutes
-    # with union), so the expensive whole-object distance transform is done once.
-    soft_original = None
+    # with union), so the expensive whole-object distance transform is done once per mask.
+    contexts = {}
     for j, model in enumerate(models, 1):
-        session.logger.status('Focus masks %d/%d: #%s' %
-                              (j, len(models), model.id_string), log=True)
+        k = pairing[j - 1]
+        if k not in contexts:
+            if multiple:
+                contexts.clear()        # each mask serves one shape: free the previous one
+            contexts[k] = _MaskContext(session, masks[k], level, keep_soft,
+                                       'Mask #%s: ' % masks[k].id_string if multiple else '')
+        ctx = contexts[k]
+        source = ctx.source
+        with_mask = ' with mask #%s' % source.id_string if multiple else ''
+        session.logger.status('Focus masks %d/%d: #%s%s' %
+                              (j, len(models), model.id_string, with_mask), log=True)
         p_shape = p_combined = None
         if save_masks:
             p_shape, p_combined = _paths(source, model, file_root,
@@ -280,20 +333,21 @@ def focus_mask_create(session, mask, shapes, level=0.95, extend=0.0, width=12.,
                 raise UserError('Output paths collide for #%s' % model.id_string)
             written.update((str(p_shape), str(p_combined)))
         spec = _shape_ellipsoid(model)
-        occupied = (_raster_ellipsoid(raw.shape, origin, basis, spec)
+        occupied = (_raster_ellipsoid(ctx.raw.shape, ctx.origin, ctx.basis, spec)
                     if spec is not None else _raster_surface(session, source, model))
         if not np.any(occupied):
-            raise UserError('Shape #%s has no voxels within mask grid' % model.id_string)
+            raise UserError('Shape #%s has no voxels within mask grid%s' % (model.id_string, with_mask))
         if only_last and j < len(models):
             outputs.append((None, None))
             continue
         sl, local = soften_binary_cropped(occupied, width=width, extend=extend,
-                                          voxel_lengths=voxel_lengths)
-        shape_data = np.zeros(raw.shape, dtype=np.float32)
+                                          voxel_lengths=ctx.voxel_lengths)
+        shape_data = np.zeros(ctx.raw.shape, dtype=np.float32)
         if sl is not None:
             shape_data[sl] = local
         shape_volume = _new_volume(session, source, shape_data,
-                                   'Focus #%s shape' % model.id_string)
+                                   'Focus #%s shape%s' % (model.id_string,
+                                                          ' (mask #%s)' % source.id_string if multiple else ''))
         del shape_data
         try:
             if save_masks:
@@ -302,21 +356,23 @@ def focus_mask_create(session, mask, shapes, level=0.95, extend=0.0, width=12.,
             if not keep_models and not keep_one_model and save_masks:
                 session.models.close([shape_volume])
         if keep_soft or extend >= 0:
-            if soft_original is None:
+            if ctx.soft_original is None:
                 if keep_soft:
-                    soft_original = np.clip(raw, 0.0, 1.0).astype(np.float32)
+                    ctx.soft_original = np.clip(ctx.raw, 0.0, 1.0).astype(np.float32)
                 else:
-                    soft_original = soften_binary(original, width=width, extend=extend,
-                                                  voxel_lengths=voxel_lengths)
-            combined_data = soft_original.copy()
+                    ctx.soft_original = soften_binary(ctx.original, width=width, extend=extend,
+                                                      voxel_lengths=ctx.voxel_lengths)
+            combined_data = ctx.soft_original.copy()
             if sl is not None:
                 np.maximum(combined_data[sl], local, out=combined_data[sl])
         else:       # shrinking does not commute with union: do it the long way
-            occupied |= original
+            occupied |= ctx.original
             combined_data = soften_binary(occupied, width=width, extend=extend,
-                                          voxel_lengths=voxel_lengths)
+                                          voxel_lengths=ctx.voxel_lengths)
         combined_volume = _new_volume(session, source, combined_data,
-                                     'Focus #%s plus original' % model.id_string)
+                                     'Focus #%s plus %s' % (model.id_string,
+                                                            'mask #%s' % source.id_string if multiple
+                                                            else 'original'))
         del combined_data, occupied
         if save_masks:
             _save_volume(session, combined_volume, p_combined)
@@ -331,10 +387,11 @@ def focus_mask_create(session, mask, shapes, level=0.95, extend=0.0, width=12.,
             session.models.close([combined_volume])
             outputs.append((None, None))
         if save_masks:
-            session.logger.info('Saved shape #%s: %s ; %s' %
-                                (model.id_string, p_shape, p_combined))
-    session.logger.info('Focus mask create: %d shape(s), %d output files%s' %
-                        (len(models), 2*len(models) if save_masks else 0,
+            session.logger.info('Saved shape #%s%s: %s ; %s' %
+                                (model.id_string, with_mask, p_shape, p_combined))
+    session.logger.info('Focus mask create: %d shape(s), %s, %d output files%s' %
+                        (len(models), '%d masks paired in order' % len(masks) if multiple else '1 mask',
+                         2*len(models) if save_masks else 0,
                          '; one combined volume kept' if keep_one_model else ''))
     return outputs
 
@@ -350,7 +407,8 @@ def register_command(logger):
                             ('keep_one_model', BoolArg), ('keep_models', BoolArg),
                             ('keep_soft', BoolArg)],
                    required_arguments=['shapes'],
-                   synopsis='Create two independent soft masks for each selected focus shape')
+                   synopsis='Create two independent soft masks for each selected focus shape '
+                            '(one mask for all shapes, or one mask per shape)')
     register('focus mask create', desc, focus_mask_create, logger=logger)
 
 

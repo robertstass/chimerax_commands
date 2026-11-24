@@ -15,6 +15,7 @@ import sys
 # Add other imported utility modules here as needed.
 UTILITY_MODULES = (
     "chimerax_custom_utils.mask_utils",
+    "chimerax_custom_utils.model_ids",
 )
 
 # Stored on the session so reopening this file cannot reset the guard.

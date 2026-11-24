@@ -18,19 +18,32 @@ soft edge mask #1
 ``` 
 To use defaults (level=0.95, extend=0, width=12)  
 Extension and shrinking follow RELION's `relion_mask_create` convention exactly (a voxel is added or removed only if its distance is strictly less than `extend` pixels), so integer extends give a mask one voxel shell smaller than earlier versions of this script did.  
+`modelId` sets where the result goes, and several masks can be given at once (see **Outputs and modelId** below): `soft edge mask #1 extend 2 modelId #10`, `soft edge mask #1-3 width 12`.  
 ## lowpass
 Fourier low-pass filter (ChimeraX only has a Gaussian filter). Cutoff is given as a resolution in Angstroms.  
 ```
 lowpass #1 resolution 15
 lowpass #1,2 resolution 8 edgeWidth 4
 lowpass #1 resolution 20 type gaussian
+lowpass #1 resolution 15 modelId #10
 ```
+`modelId` sets where the result goes (see **Outputs and modelId** below); `lowpass #1,2 resolution 8` filters both maps and puts the results in submodels.  
 The default `cosine` filter passes everything below the cutoff, removes everything above it and has a raised-cosine edge centred on 1/resolution that is `edgeWidth` Fourier pixels wide (default 2; 0 gives a brick wall that rings). `type relion` is the same shape but quantized exactly as RELION's `lowPassFilterMap` (cutoff rounded to a whole Fourier shell, edge half width int(edgeWidth/2) shells; identical to RELION for cubic maps). `type gaussian` is 0.5 at the cutoff. Voxel sizes may differ along the axes; the grid must be orthogonal. The box is treated as periodic, so density touching a box edge leaks to the opposite side.  
 The same filter works outside ChimeraX (needs `pip install mrcfile numpy scipy`; run from this directory):
 ```
 python chimerax_low_pass.py in.mrc out.mrc --resolution 15 [--edge-width 2] [--type cosine] [--angpix 1.1]
 ```
 An existing output file is overwritten; a cutoff at or beyond Nyquist is an error.  
+
+## Outputs and modelId
+`automask`, `lowpass` and `soft edge mask` accept several input maps and a `modelId` keyword that says where the results go:
+
+| Input maps | Without `modelId` | With `modelId #10` |
+| --- | --- | --- |
+| one (`#1`) | one new model, numbered by ChimeraX as usual | that model is `#10` (a submodel like `#10.2` works too) |
+| several (`#1-3`, `#1,4,7`) | **submodels** of one new parent, the lowest unused top-level number: `#4.1`, `#4.2`, `#4.3` | submodels of `#10`: `#10.1`, `#10.2`, `#10.3` (`#10.2` gives `#10.2.1`, `#10.2.2`, ...) |
+
+Inputs are taken in model-ID order, so output `.1` always belongs to the lowest-numbered input, whatever order you typed them in. Settings such as `resolution`, `width` or `level` apply to every map. The Log lists the models made. Everything is checked before any work starts: if any target ID is already in use (`#10.2` already exists, say), or a map cannot be processed (a non-orthogonal grid), the command stops with an error and makes no outputs at all. `#10` need not exist: ChimeraX refuses to add `#10.1` without a parent, so the command first makes an empty container model called `<command> outputs` (and any other missing parent, such as `#10` for `#10.2.1`), just before the first result is made. `for each` is still the tool when each map needs different settings, e.g. `for each #1-5 "soft edge mask #$ width 12 modelId #?"`. `focus mask create` does not have `modelId` yet (it makes two volumes per shape). The shared code is `chimerax_custom_utils/model_ids.py`, so adding this to another command that makes volumes takes a few lines.
 
 ## automask
 Soft mask from a refined map, the recipe of RELION's `relion_mask_create` and cryoSPARC's Volume Tools / dynamic masking: **low-pass, threshold, extend, raised-cosine soft edge**.  
@@ -39,10 +52,13 @@ automask #1
 automask #1 resolution 15 threshold 0.005 extend 3 width 12
 automask #1 relativeThreshold 0.2 extend 6 width 12 units angstroms
 automask #1 resolution 20 keepLargest true fillHoles true
+automask #1 modelId #10
+automask #1-3
 ```
 * `resolution` (default 15 A; 0 = no filtering) is applied before thresholding, with RELION's filter (cutoff rounded to a whole Fourier shell, raised-cosine edge of `edgeWidth` shells, default 2).
 * `threshold` is an absolute level on the **low-passed** map (RELION `--ini_threshold`, typically 0.002-0.02 for RELION maps). If omitted, `relativeThreshold` x the maximum of the low-passed map is used (default 0.2, cryoSPARC's dynamic-mask default). The Log reports the absolute level used.
 * `extend` and `width` are in pixels (RELION's `--extend_inimask`, `--width_soft_edge`; cryoSPARC Volume Tools) or Angstroms with `units angstroms`. cryoSPARC refinement's near/far distances correspond to extend = near, width = far - near.
+* Several maps (`automask #1-3`) each get their own mask with the same settings, placed as submodels (`#4.1-3`, or under `modelId #10`); see **Outputs and modelId** above. The Log reports threshold and equivalent RELION command for each map.
 * `keepLargest` keeps only the largest connected piece of the binary mask; `fillHoles` fills internal cavities; `invert` gives 1 - mask. These are extras, off by default. The Log reports how many disconnected pieces the binary mask had.
 * The Log also prints the equivalent `relion_mask_create` command line (checked against RELION's `mask_create.cpp`: low-pass, then binarize, then extend and soft edge, then invert). Differences from RELION: its command-line defaults are threshold 0.01, extend 0 and width 0 (ours are 0.2 x max, 3 and 8, and there is no relative threshold in RELION). RELION also refuses non-cubic maps for the low-pass; here the shell size is taken from the longest box side.
 * Masks produced are not identical to masks generated by cryoSPARC's or RELION's automasking algorithms as these are resolution dependent.
@@ -147,6 +163,15 @@ focus mask create #1 shapes #15.1-3,6-7 width 12 saveMasks true
 focus mask create #1 shapes #15 width 12 saveMasks true
 ```
 
+**Several masks.** `mask` accepts a model spec for more than one map, exactly as `shapes` does (`#5` with submodels `#5.1,#5.2,#5.3`, or `#5.1-3`). The rule is strict: the number of masks must be **1 or equal to the number of shapes**, otherwise the command stops with an error (before anything is built) that lists the counts and IDs. One mask is used for every shape, as before. With as many masks as shapes, both lists are sorted by model ID and paired in order (first mask with first shape, and so on), so each shape is combined with its own mask:
+
+```commandline
+focus mask create #5 shapes #15 width 12 saveMasks true
+focus mask create #5.1-3 shapes #15.1-3 width 12 saveMasks true
+```
+
+Each pair is worked out on its own mask's grid (masks may have different boxes or pixel sizes, and each shape is rasterized on its mask's grid), `level`, `extend`, `width` and `keepSoft` apply to every pair, and the output volumes sit on the paired mask's grid and are named `Focus #15.2 shape (mask #5.2)`. Saved file names use the paired mask's own path (or `fileRoot`) plus the shape ID, so each mask's files start with that mask's name. Masks that were not opened from a file need `fileRoot` when saving. Only one mask's working arrays are held in memory at a time. Use `for each` (below) to make a matching set of shapes or masks.
+
 Here `#1` is the input mask, `#15` is the shape collection and `#15.1-3,6-7` requests five individual shapes. Five selected shapes produce ten files. The output names include the shape model ID, for example `my_mask_shape_15_01_shape_only.mrc` and `my_mask_shape_15_01_plus_shape.mrc`. Sub-model numbers are zero-filled to the digits of the largest sibling number under the same parent (so `15.1` to `15.12` give `15_01` to `15_12` and sort in order even after wildcard expansion); the top-level model number is never padded. The `fileRoot`, `sphereAppend` and `fullAppend` keywords customize the filenames.
 
 By default, `saveMasks` is false so generated volumes remain in ChimeraX for inspection. With `saveMasks true`, **`keepOneModel` defaults to true**: all requested files are saved, temporary volumes are closed, and **only the last shape's combined mask volume** stays open for inspection. `keepOneModel false` closes all generated volumes after saving; `keepModels true` retains all of them. This changes model retention only, never the number of files written. With `keepOneModel true` and `saveMasks false` nothing but the last shape's result survives, so earlier shapes are only rasterized and checked (no volumes are built for them); use `saveMasks true` or `keepModels true` to exercise the full path for every shape.
@@ -160,6 +185,52 @@ focus mask create #1 shapes #2 width 12 saveMasks true
 **Input mask handling.** By default the input mask is binarized at `level` (now **0.95**) and given `extend`/`width` like the shapes. For an already-soft mask, binarizing at 0.5 dilates it by roughly half the width of its own soft edge (6 voxels for a 12-voxel edge). The Log warns if a soft mask is binarized below 0.9. With `keepSoft true` the mask values (clipped to 0-1) are instead used untouched in the union (`max(mask, softened shape)`), which preserves the original edge exactly whatever its profile; then `level`, `extend` and `width` apply only to the shapes.
 For `extend >= 0` the combined (shape plus original) mask is computed as the voxelwise maximum of the softened shape and the softened original, which is identical to softening their union but needs the whole-object distance transform only once.
 
+
+## for each
+Run any ChimeraX command once per item of one or more sources (models, numeric ranges, lists), with the current values filled in. It is for commands that act on one thing at a time, so you do not need a Python script for each case.
+```commandline
+for each #1-5 "shape ellipsoid radius 40,40,55 center 0,0,5 rotation 0,0,0,0 coordinateSystem #$ modelId #?"
+for each m in #1-5, r in 30:70:10 "shape sphere radius ${r} coordinateSystem #$ modelId #?.?"
+for each a in 0:90:15 "turn y 15; save rot_${i:03d}.png"
+for each c in red,green,blue "color #1 ${c}; save ${c}.png"
+```
+The first line runs the quoted command five times, with `#$` replaced by `#1`, `#2`, ... and `#?` by the next free model number (`#6`, `#7`, ...). Check what will run first with `dryRun true`, which only prints the expanded commands (including the output IDs). Several commands per iteration can be joined with `;` inside the quotes, and a command that needs quotes itself can use the other kind: `for each #1-3 'volume #$ name "x ${i}"'`.
+
+**Sources.** Write one source, or several separated by commas as `name in source` (a single unnamed source is called `v`):
+
+| Source | Gives |
+| --- | --- |
+| `#1-5`, `#5.1-3`, `sel` | models. Any model spec; sorted by ID, and a model whose parent is also named is left out, so `#5` is one model and `#5.1-3` is three. `submodels true` loops over the direct submodels of each named model instead (a model with none is skipped with a warning) |
+| `0:90:15` | numbers from start to stop **inclusive** in steps of 15. `0:90` steps by 1, `90:0:-30` counts down, `0:90:n=7` gives 7 evenly spaced values |
+| `red,green,blue` | a list. The delimiter is a comma; change it with `delimiter \|` (or any text). Quote items that contain it: `p in "0,0,5","10,0,5"`, or `p in 0,0,5\|10,0,5 delimiter \|` |
+
+Several sources run in **lockstep**: the first value of each together, then the second, and so on. They must have the same number of values, or exactly one, which is then used every time; any other mismatch is an error before anything runs. Add `zip true` to relax that: the loop then stops at the shortest source (like Python's `zip`), and a warning names the values of the longer sources that were left unused, e.g. `for each m in #1-5, a in 0:90:15 "..." zip true` uses the first five angles and says that `75, 90` were not used. Sources with exactly one value are still used every time in zip mode. A model spec is never split at the delimiter (`#1,3,5-7` is one spec), and after a comma-and-space a piece only starts a new source if it begins with `name in`, so `c in red, green, blue` is one list.
+
+**Placeholders in the command.**
+
+| Placeholder | Becomes |
+| --- | --- |
+| `#$` | the current model of the first model source, e.g. `#3` or `#5.2` (`#$.1` is its submodel 1) |
+| `${id}`, `${name}` | that model's number without `#`, or its name |
+| `${m}`, `${m.name}` | the current value of source `m` (for a model source: `5.2`, or its name) |
+| `${i}`, `${n}` | loop position (1, 2, 3, ...) and the number of iterations |
+| `${a*2+1}`, `${i+10}` | arithmetic on numeric sources (and list items that are numbers), `i` and `n`: `+ - * / // %` and brackets |
+| `${a:.1f}`, `${i:03d}` | Python-style number formats after a colon |
+| `#?` | output IDs `#6`, `#7`, `#8`, ...: the lowest unused top-level number each time (ChimeraX's own default, now explicit) |
+| `#?.?` | `#6.1`, `#6.2`, `#6.3`, ...: one new parent (next free top-level number), then submodels numbered inside it |
+| `#10.?` | `#10.1`, `#10.2`, ...: the next free submodels of `#10` (new or existing) |
+
+Each `?` means "the next free number". For patterns with several, all but the last are resolved once at the start (so `#?.?` is one new parent) and the last one counts up. The same pattern written twice in one command is the same ID, so `"shape ... modelId #?; color #? red"` colours the model it just made; different patterns (`#?` and `#?.?`) get different IDs. A parent that does not exist yet (`#6` for `#6.1`) is created as an empty model just before the command runs, because ChimeraX will not add `#6.1` without it (dry runs create nothing). IDs already handed out are remembered, so if one command fails the later outputs do not shift. Put it where the command takes a model ID, so the loop does not need to know that command's keywords.
+
+Every iteration is expanded before the first command runs, so a bad placeholder, an unknown variable or a list item that is not a number (when used in arithmetic) is reported up front with the iteration it happens in. A warning is given if the command contains no placeholder (it would just repeat). Placeholders are expanded by the outermost loop only, so loops cannot be nested.
+
+Other options: `zip true` (above), `stopOnError false` carries on after a failed command and reports every failure at the end (the default stops at the first and says where); `log false` stops echoing each command. The list of models is fixed before the first command runs, so models that the commands create are never looped over.
+
+Combined with `focus mask create`: with masks `#1-5` open, this makes one ellipsoid per mask, collected as `#6.1`-`#6.5`, and then pairs them up (five masks, five shapes):
+```commandline
+for each #1-5 "shape ellipsoid radius 40,40,55 center 0,0,5 coordinateSystem #$ modelId #?.?"
+focus mask create #1-5 shapes #6 width 12 saveMasks true
+```
 
 ## map eraser mask create (deprecated)
 `chimerax_map_eraser_mask_create.py` and its `map eraser mask create` command are **deprecated** in favour of `chimerax_focus_mask_create.py`. Use `focus mask create` for Map Eraser spheres as well as other reviewed shapes. The old command may still be retained for legacy workflows.
@@ -292,14 +363,23 @@ Reload all the scripts above. This is useful if you edit the scripts themselves 
 reload scripts
 ```
 ## Tests
-Plain-Python checks (no ChimeraX needed), run from anywhere:
+Plain-Python checks (no ChimeraX needed). Run them all with one command from the repository folder:
+```
+python run_tests.py                # every tests/test_*.py, one process each, with a summary
+python run_tests.py for_each mask  # only tests whose file name contains one of these words
+python run_tests.py -v             # also show the output of passing tests (-x stops at the first failure, -l lists them)
+```
+It exits with status 0 only if everything passed, so it can be used in scripts. Each test can also be run on its own, from anywhere:
 ```
 python tests/test_mask_tools.py      # low-pass, automask, RELION cross-checks, low-pass command line
+python tests/test_model_id_option.py   # several maps + modelId for automask, lowpass, soft edge mask (stand-in ChimeraX objects)
 python tests/test_vertex_shapes.py   # vertex shapes, separation, angle scales, focus mask union
 python tests/test_select_and_color_map.py   # select by name matching, color map sequence
 python tests/test_cycle_models.py   # cycle list / fixed model planning
+python tests/test_for_each.py   # for each: sources, lockstep, placeholders, output IDs, error handling
+python tests/test_focus_multi_mask.py   # focus mask create with several masks (stand-in ChimeraX objects)
 ```
-`tests/test_auto_focus_examples.py` runs inside ChimeraX on large maps kept outside the repository (see above).
+`tests/test_auto_focus_examples.py` runs inside ChimeraX on large maps kept outside the repository (see above), so `run_tests.py` skips it.
 
 ## Installation
 Download the git repository. Open ChimeraX and go to Favourites -> Settings -> Startup.  

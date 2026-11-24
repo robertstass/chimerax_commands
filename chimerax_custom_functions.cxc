@@ -20,3 +20,4 @@ open ./chimerax_low_pass.py
 open ./chimerax_automask.py
 open ./chimerax_select_by_name.py
 open ./chimerax_color_map.py
+open ./chimerax_for_each.py

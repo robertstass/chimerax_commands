@@ -10,6 +10,9 @@ directory must be importable so that `chimerax_custom_utils.mask_utils` is found
     lowpass #1 resolution 15
     lowpass #1,2 resolution 8 edgeWidth 4
     lowpass #1 resolution 20 type gaussian
+    lowpass #1 resolution 15 modelId #10      # put the result at #10
+    lowpass #1-3 resolution 15                # several maps: results go to submodels #4.1-3
+    lowpass #1-3 resolution 15 modelId #10    # ... or #10.1, #10.2, #10.3
 
 Outside ChimeraX (needs `pip install mrcfile numpy scipy`):
 
@@ -28,17 +31,23 @@ import sys
 import numpy as np
 from chimerax_custom_utils.mask_utils import (
     low_pass_filter, grid_voxel_lengths_kji, check_orthogonal_grid)
+from chimerax_custom_utils.model_ids import model_id_arg, sorted_inputs, output_ids_for, ensure_parents
 
 
-def lowpass(session, volumes, resolution, edge_width=2.0, type='cosine'):
+def lowpass(session, volumes, resolution, edge_width=2.0, type='cosine', model_id=None):
     from chimerax.core.errors import UserError
     from chimerax.map_data import ArrayGridData
     from chimerax.map import volume_from_grid_data
 
-    if volumes is None or len(volumes) == 0:
-        raise UserError('Please specify a map to filter')
+    volumes = sorted_inputs(volumes, 'lowpass')
+    try:
+        for volume in volumes:
+            check_orthogonal_grid(volume.data)
+    except ValueError as err:
+        raise UserError('lowpass: %s' % err)
+    ids = output_ids_for(session, len(volumes), model_id, 'lowpass')
     outputs = []
-    for volume in volumes:
+    for k, volume in enumerate(volumes):
         grid = volume.data
         try:
             check_orthogonal_grid(grid)
@@ -53,9 +62,12 @@ def lowpass(session, volumes, resolution, edge_width=2.0, type='cosine'):
             cell_angles=grid.cell_angles, rotation=grid.rotation,
             symmetries=grid.symmetries,
             name='%s low pass %.3g A' % (volume.name, resolution))
-        output = volume_from_grid_data(new_grid, session)
+        ensure_parents(session, ids[k], 'lowpass')
+        output = volume_from_grid_data(new_grid, session, model_id=ids[k])
         output.scene_position = volume.scene_position
         outputs.append(output)
+    if len(outputs) > 1:
+        session.logger.info('lowpass: made %s' % ' '.join('#' + o.id_string for o in outputs))
     return outputs[0] if len(outputs) == 1 else outputs
 
 
@@ -66,7 +78,7 @@ def register_command(logger):
     desc = CmdDesc(
         required=[('volumes', MapsArg)],
         keyword=[('resolution', FloatArg), ('edge_width', FloatArg),
-                 ('type', EnumOf(['cosine', 'relion', 'gaussian']))],
+                 ('type', EnumOf(['cosine', 'relion', 'gaussian'])), ('model_id', model_id_arg())],
         required_arguments=['resolution'],
         synopsis='Fourier low-pass filter a map at a resolution in Angstroms')
     register('lowpass', desc, lowpass, logger=logger)
