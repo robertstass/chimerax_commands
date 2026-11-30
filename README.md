@@ -322,6 +322,17 @@ selectiontochromakey selection.png transparentBackground false
 
 By default, the selection is coloured `#00FF00` on a `#FFFFFF` background. Original colours, lighting, silhouettes and selection highlighting are restored after saving.
 
+## default level
+
+Reset the surface level of one or more volumes to their initial default values. An optional factor can be used to multiply the default levels, making it easy to adjust the threshold relative to the original value.
+
+Usage:
+```
+default level #1 factor 0.5
+```
+
+This sets the surface level of volume #1 to 0.5 times its initial default level. If no factor is provided, the original default level is restored.
+
 
 ## Residue shortcuts
 A collection of commands including "to residue", "previous residue", "next residue", "first residue" and "last residue" to identify and scroll through residues of a chain. Additionally a button panel is created for quick access to each of these commands. 
