@@ -3,10 +3,13 @@
 Needs matplotlib (shipped with ChimeraX); the color map checks are skipped only if it is not installed."""
 import os
 import sys
+import types
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))     # repo root
 sys.path.insert(0, ROOT)
 
+import chimerax_select_by_name as sbn
+from chimerax_custom_utils import spec_chunks
 from chimerax_select_by_name import make_matcher, matching_ids, selection_command
 import chimerax_color_map as cm
 
@@ -56,6 +59,106 @@ def check_select_by_name():
     assert selection_command('', []) == 'select clear' and selection_command('intersect', []) == 'select clear'
     assert selection_command('add', []) is None and selection_command('subtract', []) is None
     print('select by name ok')
+
+
+def check_select_by_name_chunking():
+    """Long selections are split over several commands (ChimeraX hits a RecursionError on very long ones)."""
+    ids_ = [str(i) for i in range(1, 11)]
+    assert sbn.selection_commands('', ids_, 4) == ['select #1 | #2 | #3 | #4', 'select add #5 | #6 | #7 | #8',
+                                                   'select add #9 | #10']       # replace once, then add
+    assert sbn.selection_commands('add', ids_, 4)[1] == 'select add #5 | #6 | #7 | #8'
+    assert sbn.selection_commands('subtract', ids_, 4)[2] == 'select subtract #9 | #10'
+    assert sbn.selection_commands('', ids_, 10) == [selection_command('', ids_)]   # fits: unchanged single command
+    assert sbn.selection_commands('intersect', ids_, 10) == [selection_command('intersect', ids_)]
+    assert sbn.selection_commands('', [], 4) == ['select clear'] and sbn.selection_commands('add', [], 4) == []
+    try:
+        sbn.selection_commands('intersect', ids_, 4)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('chunked intersect would silently give the wrong answer')
+
+    # intersect = subtract what is selected and does not match; submodels follow a matching parent
+    drop, kept = sbn.intersect_drop_ids(['1', '3.1'], ['1', '1.5', '2', '3', '3.1', '3.2', '4'])
+    assert drop == ['2', '3.2', '4'] and kept == ['3'], (drop, kept)     # 1.5 stays: #1 covers it
+    assert sbn.intersect_drop_ids(['1'], []) == ([], [])
+
+    # end to end with a stand-in session that fails like ChimeraX when a command names too many models
+    limit = 50
+    ran, logs = [], []
+
+    def fake_run(session, command, log=True):
+        assert command.count('#') <= limit, 'command too long for ChimeraX: %d models' % command.count('#')
+        ran.append(command)
+        session.apply(command)
+
+    class FakeLogger:
+        def info(self, text): logs.append(('info', text))
+        def warning(self, text): logs.append(('warning', text))
+
+    class FakeSession:
+        def __init__(self, names, selected):
+            self.names, self.selected, self.logger = names, set(selected), FakeLogger()
+            self.models = types.SimpleNamespace(
+                list=lambda: [FakeModel(i, n) for i, n in self.names.items()])
+            self.selection = types.SimpleNamespace(            # session.selection.models()
+                models=lambda: [FakeModel(i, self.names[i]) for i in sorted(self.selected, key=sbn._key)])
+
+        def apply(self, command):                            # a tiny `select` that understands "#a | #b"
+            words = command.split(' ', 1)[1]
+            mode = words.split(' ', 1)[0] if words.split(' ', 1)[0] in ('add', 'subtract') else ''
+            spec = words[len(mode):].strip()
+            hit = set()
+            for term in spec.split(' | '):
+                t = term.strip('#')
+                hit |= {i for i in self.names if i == t or i.startswith(t + '.')}      # a parent covers its submodels
+            self.selected = (hit if not mode else self.selected | hit if mode == 'add' else self.selected - hit)
+
+    core = types.ModuleType('chimerax.core')
+    commands = types.ModuleType('chimerax.core.commands')
+    errors = types.ModuleType('chimerax.core.errors')
+    commands.run = fake_run
+    errors.UserError = type('UserError', (Exception,), {})
+    saved = {k: sys.modules.get(k) for k in ('chimerax', 'chimerax.core', 'chimerax.core.commands', 'chimerax.core.errors')}
+    sys.modules.update({'chimerax': types.ModuleType('chimerax'), 'chimerax.core': core,
+                        'chimerax.core.commands': commands, 'chimerax.core.errors': errors})
+    old_max = spec_chunks.MAX_MODELS_PER_COMMAND
+    spec_chunks.MAX_MODELS_PER_COMMAND = limit
+    try:
+        n = 237                                              # 1, 3, 5 ... match (odd numbers are "map_*")
+        names = {str(i): ('map_%d.mrc' % i if i % 2 else 'other_%d.mrc' % i) for i in range(1, n + 1)}
+        names.update({'300': 'group', '300.1': 'map_sub.mrc', '300.2': 'other_sub.mrc'})
+        odd = {i for i in names if names[i].startswith('map_')}
+
+        for mode, start, want in (('', {'2'}, odd),
+                                  ('add', {'2', '4'}, odd | {'2', '4'}),
+                                  ('subtract', set(names), set(names) - odd)):
+            ran.clear()
+            session = FakeSession(names, start)
+            sbn._select(session, mode, 'map_*', None, True)
+            assert session.selected == want, (mode, len(session.selected), len(want))
+            assert len(ran) > 1, 'should have needed several commands'
+
+        ran.clear(); logs.clear()                            # intersect: only selected models that match survive
+        session = FakeSession(names, {'1', '2', '3', '4', '300.1', '300.2', '230'})
+        sbn._select(session, 'intersect', 'map_*', None, True)
+        assert session.selected == {'1', '3', '300.1'}, session.selected
+        assert all(c.startswith('select subtract') for c in ran) and ran
+        assert not [l for l in logs if l[0] == 'warning'], logs
+
+        ran.clear(); logs.clear()                            # non-matching parent with a matching submodel
+        session = FakeSession(names, {'1', '300', '300.1', '300.2'})
+        sbn._select(session, 'intersect', 'map_*', None, True)
+        assert session.selected == {'1', '300', '300.1'}, session.selected     # #300 left (see warning), #300.2 dropped
+        assert any(l[0] == 'warning' and '#300' in l[1] for l in logs), logs
+    finally:
+        spec_chunks.MAX_MODELS_PER_COMMAND = old_max
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+    print('select by name chunking ok')
 
 
 def check_color_map():
@@ -129,4 +232,5 @@ def check_color_map():
 
 if __name__ == '__main__':
     check_select_by_name()
+    check_select_by_name_chunking()
     check_color_map()

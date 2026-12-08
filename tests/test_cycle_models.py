@@ -2,6 +2,7 @@
     python tests/test_cycle_models.py"""
 import os
 import sys
+import types
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import chimerax_cycle_models as cy
@@ -86,9 +87,65 @@ def check_top_level_ids():
     print('top level ids ok')
 
 
+def check_hide_is_chunked():
+    """Hiding very many models outside the list must not use one huge spec (RecursionError in ChimeraX)."""
+    from chimerax_custom_utils import spec_chunks
+    assert spec_chunks.chunks([]) == [] and spec_chunks.chunks([1, 2, 3], 2) == [[1, 2], [3]]
+    assert spec_chunks.chunks(range(5), 5) == [[0, 1, 2, 3, 4]]
+
+    class Model(M):
+        def __init__(self, i, visible):
+            super().__init__(i)
+            self.visible = visible
+
+        def _set_display(self, on):
+            self.visible = on
+
+        def child_models(self):
+            return []
+
+    commands = []
+
+    def fake_run(session, command, log=True):
+        assert command.count('#') <= 40, 'command too long: %d models' % command.count('#')
+        commands.append(command)
+        for term in command[len('hide '):-len(' models')].split(' | '):
+            session.by_id[int(term.strip('#!'))].visible = False
+
+    class Logger:
+        def info(self, text): pass
+        def warning(self, text): pass
+        def status(self, text, log=False): pass
+
+    n = 300
+    models = [Model(i, True) for i in range(1, n + 1)]
+    session = types.SimpleNamespace(models=models, logger=Logger(), by_id={m.id[0]: m for m in models})
+    commands_mod = types.ModuleType('chimerax.core.commands')
+    commands_mod.run = fake_run
+    saved = {k: sys.modules.get(k) for k in ('chimerax', 'chimerax.core', 'chimerax.core.commands')}
+    sys.modules.update({'chimerax': types.ModuleType('chimerax'), 'chimerax.core': types.ModuleType('chimerax.core'),
+                        'chimerax.core.commands': commands_mod})
+    old_max, old_list, old_fixed = spec_chunks.MAX_MODELS_PER_COMMAND, cy.cycle_list_ids, cy.always_visible_model_ids
+    spec_chunks.MAX_MODELS_PER_COMMAND = 40
+    try:
+        cy.cycle_list_ids, cy.always_visible_model_ids = [1, 2, 3], []
+        cy.cycle_models(session, 1)                                  # 297 visible models outside the list
+        assert len(commands) == 8, len(commands)                     # 297 / 40, rounded up
+        assert [m.id[0] for m in models if m.visible] == [1], [m.id[0] for m in models if m.visible]
+    finally:
+        spec_chunks.MAX_MODELS_PER_COMMAND, cy.cycle_list_ids, cy.always_visible_model_ids = old_max, old_list, old_fixed
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+    print('chunked hide ok')
+
+
 if __name__ == '__main__':
     check_default_behaviour()
     check_list()
     check_fixed_subset_of_list()
     check_outside_list()
     check_top_level_ids()
+    check_hide_is_chunked()

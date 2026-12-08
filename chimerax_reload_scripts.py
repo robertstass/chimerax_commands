@@ -16,6 +16,7 @@ import sys
 UTILITY_MODULES = (
     "chimerax_custom_utils.mask_utils",
     "chimerax_custom_utils.model_ids",
+    "chimerax_custom_utils.spec_chunks",
 )
 
 # Stored on the session so reopening this file cannot reset the guard.

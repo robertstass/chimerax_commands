@@ -95,7 +95,9 @@ def cycle_models(session, cycle_by):
     if outside:
         # '#!N' (model only) with `hide ... models`, rather than `hide #N models`, keeps the model panel colour key
         from chimerax.core.commands import run
-        run(session, 'hide ' + ' | '.join('#!%s' % i for i in outside) + ' models', log=False)
+        from chimerax_custom_utils.spec_chunks import chunks      # a very long spec raises a RecursionError
+        for part in chunks(outside):
+            run(session, 'hide ' + ' | '.join('#!%s' % i for i in part) + ' models', log=False)
     for i in hide_ids:
         top_models[i]._set_display(False)
     _show(top_models[show_id])

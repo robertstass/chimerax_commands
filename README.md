@@ -249,6 +249,8 @@ select by name "j263_*" caseSensitive false
 ```
 Without `add`/`subtract`/`intersect` the current selection is replaced. If nothing matches, a plain call clears the selection (as does `intersect`), `add` and `subtract` change nothing, and a warning is logged. The Log lists the models that matched. Only model names are matched (not atom names), and submodels are included. To use a pattern that is literally `add`, quote it.  
 
+Very long selections: ChimeraX fails with `RecursionError: maximum recursion depth exceeded` if a single command names too many models, so the models are split over several `select` commands of at most `MAX_MODELS_PER_COMMAND` (200, a constant in `chimerax_custom_utils/spec_chunks.py`, shared with `next model`/`previous model`; set it comfortably below the point where ChimeraX stumbles for you). A plain call replaces the selection with the first chunk and adds the rest, `add` and `subtract` simply repeat. `intersect` cannot be done chunk by chunk (it would keep only models in every chunk), so when it is too long it subtracts the selected models that do not match instead. A model that does not match but has matching submodels cannot be subtracted without taking those submodels with it, so it is left selected and a warning names it. Selections short enough for one command run exactly as before.  
+
 ## color map
 Hand out colours from a stored sequence. First define the sequence, either from a matplotlib colormap (matplotlib ships with ChimeraX) split into `n` colours, or as an explicit list of hex codes (colour names and commas also work):
 ```commandline
@@ -353,7 +355,7 @@ By default every top-level model is cycled. To cycle over a subset instead, give
 cycle models list #3-8
 cycle models list
 ```
-Both commands accept any atom spec or `sel`; the top-level model each atom or model belongs to is used. Fixed models are a subset of the cycle list: a fixed model is only kept visible if it is also in the list. Each time next/previous model runs, visible models outside the list are hidden with `hide #!N models` (the `!` keeps the colour key in the model panel).
+Both commands accept any atom spec or `sel`; the top-level model each atom or model belongs to is used. Fixed models are a subset of the cycle list: a fixed model is only kept visible if it is also in the list. Each time next/previous model runs, visible models outside the list are hidden with `hide #!N models` (the `!` keeps the colour key in the model panel). If many models are visible outside the list, the `hide` is split over several commands (see `select by name` for the limit) to avoid a `RecursionError`.
 The button panel can be moved into the top bar of ChimeraX. Right click the panel and select "Save tool position" to save the location for future sessions. If you don't want the button panel, comment out the call to create_button_panel() at the end of the chimerax_cycle_models.py script. 
 
 ## reload scripts 
